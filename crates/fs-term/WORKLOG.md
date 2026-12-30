@@ -76,3 +76,18 @@ Debug 和 Release 各通过 24 个单元测试，包含原有 11 项和新增 13
 - 公开 API 签名不变。仅在底部自动跟随新输出，已上滚时尽量保留原来的行。若内容已被淘汰，停在最早仍可读的行。进入备用屏时偏移和历史长度均为 0，退出后回到主屏底部，可重新上滚。原有测试无须改写。
 - 深历史网格在回到底部、写入或真实缩放时释放。首次深读和写入后的再次深读仍要扩容。公开可读历史上限为 65535 行。仅一列时放不下的双宽字符显示为 `�`。
 - 为限制控制序列缓冲区，长度达到 4096 字节且尚未结束的序列会分段转交 vt100。在这种序列结束前，临时调整尺寸会跳过需要插入终端控制码的行末保护。
+
+## 2026-12-30 · 0.2.0 终端输入边界
+
+- 核查 vt100 0.15.2 的 osc_dispatch 仅实现 OSC 0、1、2，不会写剪贴板，未支持的参数可能进入调试日志。vte 0.11.1 默认 no_std 的 OSC 缓冲为 1024 字节，截断多字节字符可能令标题丢失。未复现默认依赖无界累积 OSC 或写系统剪贴板。
+- `src/margin.rs` 在进入 vt100 前处理 OSC 0 和 2，最多 1024 个 Unicode 标量、4096 个 UTF-8 字节，支持 BEL 和跨包 ST。忽略 OSC 52 等其他命令、DCS、SOS、PM、APC，不转发其正文。CSI 等控制序列整体上限 4096 字节，超限后丢弃到结束，不把半截命令交给解析器。插入字符、插入行、向下滚动的超大计数按网格尺寸限制。
+- `src/lib.rs` 改为增量解码，处理输出已满的返回值，去掉原先随单次输入扩大而分配的转换缓冲。保持可配置历史容量和既有公开接口。配置为 5000 行时已验证淘汰、极端偏移、快照及全文导出。
+- 既有 24 项和新增 6 项全部通过，覆盖多字节长标题、OSC 52、每类 1 MiB 未终止控制输入及其间的历史读取和缩放、连续 262144 个 BEL、畸形 UTF-8 与 GBK、5000 行历史。断言解析缓存长度与恢复渲染，未在这些输入上观察到 panic。未做进程级内存基准。
+
+在 Windows x64 GNU、Rust 1.101.0 下使用隔离的临时目录、Cargo 缓存和构建目录。保留指定环境变量，使用 `--target-dir crates/fs-setup/target/security` 限定实际输出。工作区锁文件由 Cargo 自动解析更新。
+
+- `cargo test -p fs-security -p fs-setup -p fs-term --locked` 通过，共 61 项，0 失败。
+- `cargo build -p fs-security -p fs-setup -p fs-term --locked` 通过。
+- `cargo clippy -p fs-security -p fs-setup -p fs-term --all-targets --locked -- -D warnings` 通过。
+- `cargo fmt -p fs-security -p fs-setup -p fs-term -- --check` 通过，`cargo fmt --all -- --check` 通过。
+- `cargo check --workspace --locked` 通过。Cargo 对 fs-term 和 fs-core 原有的未使用依赖 thiserror 给出提示。

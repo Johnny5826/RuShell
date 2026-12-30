@@ -1,12 +1,24 @@
 mod support;
 
 use fs_ssh::{
-    connect, BackendCommand as Cmd, BackendEvent as Event, ConnectionHandle, HostKeyPolicy,
-    SftpResponse as Response, SshAuth, SshParams, PROBE_COMMAND,
+    connect, list_known_hosts, remove_known_host, BackendCommand as Cmd, BackendEvent as Event,
+    ConnectionHandle, HostKeyPolicy, SftpResponse as Response, SshAuth, SshParams, PROBE_COMMAND,
+    SHELL_BUFFER_LIMIT_BYTES,
 };
-use std::{fs, time::Duration};
+use std::{
+    fs,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use support::*;
-use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    net::TcpListener,
+    time::{sleep, timeout},
+};
 
 fn open_shell() -> Cmd {
     Cmd::OpenShell {
@@ -39,11 +51,15 @@ async fn shell_exec_and_sftp_share_one_connection() {
     }));
     assert!(conn.send(Cmd::Input(b"hello".to_vec())));
     assert!(conn.send(Cmd::SftpHome { req_id: 4 }));
-    let mut seen = [false; 5];
-    for _ in 0..seen.len() {
+    let mut seen = [false; 3];
+    let mut shell_output = Vec::new();
+    while !seen.iter().all(|&done| done) || shell_output.len() < b"132x45hello".len() {
         let index = match next(&mut conn).await {
-            Event::ShellData(data) if data == b"132x45" => 0,
-            Event::ShellData(data) if data == b"hello" => 1,
+            Event::ShellData(data) => {
+                shell_output.extend(data);
+                assert!(b"132x45hello".starts_with(&shell_output));
+                continue;
+            }
             Event::ExecResult {
                 req_id: id @ (2 | 3),
                 result,
@@ -59,11 +75,11 @@ async fn shell_exec_and_sftp_share_one_connection() {
                 );
                 assert_eq!(out.stderr, "diagnostic");
                 assert_eq!(out.exit_status, Some(7));
-                id as usize
+                id as usize - 2
             }
             Event::SftpResult { req_id: 4, result } => {
                 assert!(matches!(result.unwrap(), Response::Home(home) if home == "/home"));
-                4
+                2
             }
             _ => panic!("unexpected channel event"),
         };
@@ -109,6 +125,111 @@ async fn rejected_requests_are_nonfatal() {
     disconnect(conn).await;
 }
 
+async fn full_shell() -> (ConnectionHandle, Arc<AtomicUsize>) {
+    let (params, fp, written) = streaming_peer().await;
+    let mut conn = connected(params, &fp).await;
+    assert_eq!(conn.pending_shell_bytes(), 0);
+    assert!(conn.send(open_shell()));
+    assert!(matches!(next(&mut conn).await, Event::ShellOpened));
+    // Observe only the byte counter. No events are polled during the stall.
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let pending = conn.pending_shell_bytes();
+            assert!(pending <= SHELL_BUFFER_LIMIT_BYTES);
+            if pending == SHELL_BUFFER_LIMIT_BYTES && written.load(Ordering::Relaxed) > pending {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("shell did not fill its buffer");
+    (conn, written)
+}
+
+#[tokio::test]
+async fn full_shell_backpressures_peer_but_not_exec_or_sftp_and_delivers_every_byte() {
+    let (mut conn, written) = full_shell().await;
+    assert!(conn.send(Cmd::Exec {
+        req_id: 101,
+        command: "still-alive".into()
+    }));
+    assert!(conn.send(Cmd::SftpHome { req_id: 102 }));
+    sleep(Duration::from_millis(200)).await;
+    let stalled = written.load(Ordering::Relaxed);
+    assert!(stalled < STREAM_BYTES);
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(written.load(Ordering::Relaxed), stalled);
+    assert_eq!(conn.pending_shell_bytes(), SHELL_BUFFER_LIMIT_BYTES);
+    let mut exec = false;
+    let mut sftp = false;
+    for _ in 0..2 {
+        match next(&mut conn).await {
+            Event::ExecResult {
+                req_id: 101,
+                result: Ok(out),
+            } => exec = out.stdout == "still-alive",
+            Event::SftpResult {
+                req_id: 102,
+                result: Ok(Response::Home(home)),
+            } => sftp = home == "/home",
+            _ => panic!("control event delayed by a full shell"),
+        }
+    }
+    assert!(exec && sftp);
+    assert_eq!(conn.pending_shell_bytes(), SHELL_BUFFER_LIMIT_BYTES);
+    let mut offset = 0;
+    loop {
+        match next(&mut conn).await {
+            Event::ShellData(data) => {
+                assert!(!data.is_empty() && data.len() <= 64 * 1024);
+                let mut bytes = data.as_slice();
+                while !bytes.is_empty() {
+                    let n = if offset < STREAM_BYTES {
+                        let n = bytes.len().min(BLOCK_BYTES - offset % BLOCK_BYTES);
+                        let expected = (offset / BLOCK_BYTES) as u8;
+                        assert!(
+                            bytes[..n].iter().all(|&byte| byte == expected),
+                            "corruption at block {offset}"
+                        );
+                        n
+                    } else {
+                        let start = offset - STREAM_BYTES;
+                        assert_eq!(bytes, &STREAM_END[start..start + bytes.len()]);
+                        bytes.len()
+                    };
+                    offset += n;
+                    bytes = &bytes[n..];
+                }
+                assert!(conn.pending_shell_bytes() <= SHELL_BUFFER_LIMIT_BYTES);
+            }
+            Event::ShellClosed { reason } => {
+                assert_eq!(reason.as_deref(), Some("Shell 退出码 0"));
+                break;
+            }
+            _ => panic!("unexpected event while draining the shell"),
+        }
+    }
+    assert_eq!(written.load(Ordering::Relaxed), STREAM_BYTES);
+    assert_eq!(offset, STREAM_BYTES + STREAM_END.len());
+    assert_eq!(conn.pending_shell_bytes(), 0);
+    disconnect(conn).await;
+}
+
+#[tokio::test]
+async fn disconnect_cancels_a_full_shell_without_polling() {
+    let (mut conn, _) = full_shell().await;
+    assert!(conn.send(Cmd::Disconnect));
+    timeout(Duration::from_secs(3), async {
+        while !conn.is_finished() {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("blocked shell reader outlived disconnect");
+    assert!(matches!(conn.try_recv(), Some(Event::Disconnected { .. })));
+}
+
 #[tokio::test]
 async fn duplicate_shell_open_reports_nonfatal_error() {
     let (params, fingerprint) = start(None).await;
@@ -152,6 +273,28 @@ async fn shell_waits_for_exit_status_after_eof() {
             reason: Some(reason)
         } if reason == "Shell 退出码 9"
     ));
+    disconnect(conn).await;
+}
+
+#[tokio::test]
+async fn shell_status_before_last_output_still_drains_before_close() {
+    let (params, fingerprint) = start(None).await;
+    let mut conn = connected(params, &fingerprint).await;
+    assert!(conn.send(open_shell()));
+    assert!(matches!(next(&mut conn).await, Event::ShellOpened));
+    assert!(matches!(next(&mut conn).await, Event::ShellData(data) if data == b"ready"));
+    assert!(conn.send(Cmd::Input(b"status-first".to_vec())));
+    timeout(Duration::from_secs(3), async {
+        while conn.pending_shell_bytes() != b"last output".len() {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("missing final output after exit status");
+    assert!(matches!(next(&mut conn).await, Event::ShellData(data) if data == b"last output"));
+    assert!(
+        matches!(next(&mut conn).await, Event::ShellClosed { reason: Some(reason) } if reason == "Shell 退出码 3")
+    );
     disconnect(conn).await;
 }
 
@@ -262,6 +405,125 @@ async fn host_policy_persists_and_rejects_changes() {
     params.host_key_policy = HostKeyPolicy::AcceptNew;
     failure(connect(params), "主机密钥不匹配").await;
     assert!(fs::read_to_string(path).unwrap() == changed);
+}
+
+async fn prompted(params: &SshParams, expected: &str) -> ConnectionHandle {
+    let mut conn = connect(params.clone());
+    // An unsolicited answer must not pre-authorize the next prompt.
+    assert!(conn.send(Cmd::HostKeyDecision {
+        accept: true,
+        remember: true
+    }));
+    assert!(matches!(next(&mut conn).await, Event::HostKeyUnknown {
+        host, port, key_type, fingerprint,
+    } if host == params.host && port == params.port && key_type == "ssh-ed25519" && fingerprint == expected));
+    conn
+}
+
+async fn accept(mut conn: ConnectionHandle, remember: bool, expected: &str) -> ConnectionHandle {
+    assert!(conn.send(Cmd::HostKeyDecision {
+        accept: true,
+        remember
+    }));
+    assert!(conn.send(Cmd::HostKeyDecision {
+        accept: false,
+        remember: false
+    }));
+    assert!(
+        matches!(next(&mut conn).await, Event::Connected { fingerprint, .. } if fingerprint == expected)
+    );
+    conn
+}
+
+#[tokio::test]
+async fn ask_remember_reconnect_and_remove() {
+    let (mut params, fp) = start(None).await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("nested/known_hosts");
+    params.known_hosts_path = Some(path.clone());
+    params.host_key_policy = HostKeyPolicy::Ask;
+    let first = prompted(&params, &fp).await;
+    let second = prompted(&params, &fp).await;
+    assert!(!path.exists());
+    disconnect(accept(first, true, &fp).await).await;
+    disconnect(accept(second, true, &fp).await).await;
+    disconnect(connected(params.clone(), &fp).await).await;
+    let entries = list_known_hosts(&path).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].host, params.host);
+    assert_eq!(entries[0].port, params.port);
+    assert_eq!(entries[0].fingerprint, fp);
+    assert!(remove_known_host(&path, &params.host, params.port, "ssh-ed25519", &fp).unwrap());
+    disconnect(prompted(&params, &fp).await).await;
+}
+
+#[tokio::test]
+async fn ask_once_does_not_pin_and_confirmation_has_its_own_timeout() {
+    let (mut params, fp) = start(None).await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("known_hosts");
+    params.known_hosts_path = Some(path.clone());
+    params.host_key_policy = HostKeyPolicy::Ask;
+    params.connect_timeout = Duration::from_secs(1);
+    let mut conn = prompted(&params, &fp).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(conn.try_recv().is_none());
+    disconnect(accept(conn, false, &fp).await).await;
+    disconnect(accept(prompted(&params, &fp).await, false, &fp).await).await;
+    assert!(!path.exists());
+    params.known_hosts_path = None;
+    disconnect(accept(prompted(&params, &fp).await, true, &fp).await).await;
+    params.host_key_policy = HostKeyPolicy::Strict;
+    failure(connect(params), "严格主机密钥").await;
+}
+
+#[tokio::test]
+async fn ask_reject_and_disconnect_do_not_pin() {
+    let (mut params, fp) = start(None).await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("known_hosts");
+    params.known_hosts_path = Some(path.clone());
+    params.host_key_policy = HostKeyPolicy::Ask;
+    let conn = prompted(&params, &fp).await;
+    assert!(conn.send(Cmd::HostKeyDecision {
+        accept: false,
+        remember: true
+    }));
+    failure(conn, "已拒绝主机密钥").await;
+    let conn = prompted(&params, &fp).await;
+    timeout(Duration::from_secs(2), disconnect(conn))
+        .await
+        .unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn ask_rechecks_after_prompt_and_fails_closed_on_corruption() {
+    let (mut params, fp) = start(None).await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("known_hosts");
+    params.known_hosts_path = Some(path.clone());
+    params.host_key_policy = HostKeyPolicy::Ask;
+    for remember in [false, true] {
+        fs::write(&path, []).unwrap();
+        let conn = prompted(&params, &fp).await;
+        let changed = format!(
+            "{}:{} {}\n",
+            params.host,
+            params.port,
+            generate().public_key().to_openssh().unwrap()
+        );
+        fs::write(&path, &changed).unwrap();
+        assert!(conn.send(Cmd::HostKeyDecision {
+            accept: true,
+            remember
+        }));
+        failure(conn, "主机密钥不匹配").await;
+        failure(connect(params.clone()), "主机密钥不匹配").await;
+        assert!(fs::read_to_string(&path).unwrap() == changed);
+    }
+    fs::write(&path, format!("{}:{} damaged", params.host, params.port)).unwrap();
+    failure(connect(params), "主机密钥不匹配").await;
 }
 
 #[tokio::test]

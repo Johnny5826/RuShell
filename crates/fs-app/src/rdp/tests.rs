@@ -1,11 +1,10 @@
 use super::*;
-use crate::credentials::encode;
 use tempfile::tempdir;
 
 #[test]
 fn complete_desktop_file_with_unicode_and_no_secrets() {
     let mut s = SessionConfig::new_rdp("root", "Demo", "192.0.2.30", r"DEMO\测试用户");
-    s.password = encode("demo");
+    s.password = "fsv1:demo".into();
     let text = rdp_file_text(&s);
     let expected = [
         "full address:s:192.0.2.30:3389",
@@ -21,7 +20,7 @@ fn complete_desktop_file_with_unicode_and_no_secrets() {
         "disable wallpaper:i:1",
         "allow font smoothing:i:1",
         "allow desktop composition:i:1",
-        "redirectclipboard:i:1",
+        "redirectclipboard:i:0",
         "redirectprinters:i:0",
         "redirectcomports:i:0",
         "redirectsmartcards:i:0",
@@ -30,11 +29,11 @@ fn complete_desktop_file_with_unicode_and_no_secrets() {
         "videoplaybackmode:i:1",
         "authentication level:i:2",
         "promptcredentialonce:i:1",
-        "prompt for credentials:i:0",
+        "prompt for credentials:i:1",
         "enablecredsspsupport:i:1",
         "remoteapplicationmode:i:0",
         "negotiate security layer:i:1",
-        "drivestoredirect:s:*",
+        "drivestoredirect:s:",
         "networkautodetect:i:0",
         "bandwidthautodetect:i:0",
     ];

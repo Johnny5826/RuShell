@@ -1,7 +1,10 @@
 use crate::{
     app::{restored_position, AppArgs, RuShellApp},
     connection::Status,
-    credentials::{authentication, decode, duplicate, encode, Form, KEY_PATH},
+    credentials::{
+        authentication, decode_legacy_fsv1 as decode, duplicate, password_key, saved_password,
+        Form, KEY_PATH,
+    },
     files::unique_name,
     forms::Field,
     layout::bottom_height,
@@ -19,6 +22,7 @@ use tempfile::{tempdir, TempDir};
 
 mod data_dir;
 mod rdp;
+mod security;
 
 fn app(demo: bool) -> (TempDir, RuShellApp) {
     let dir = tempdir().unwrap();
@@ -54,12 +58,7 @@ fn saved_password_compatibility() {
     assert!(decode("unknown").is_none());
     assert!(decode("fsv1:~1~x").is_none());
     assert_eq!(decode("fsv1:old").unwrap(), "old");
-    assert_eq!(encode(""), "");
-    for s in ["demo", "中文测试", "fsv1:prefix"] {
-        let saved = encode(s);
-        assert!(saved.starts_with("fsv1:") && !saved.contains(s));
-        assert_eq!(decode(&saved).as_deref(), Some(s));
-    }
+    assert_eq!(decode("fsv1:~1~3e3f3735").as_deref(), Some("demo"));
 }
 #[test]
 fn editor_validation_copy_and_key_auth() {
@@ -85,13 +84,13 @@ fn editor_validation_copy_and_key_auth() {
     form.path = "example.key".into();
     form.passphrase = "demo".into();
     let session = form.finish().unwrap();
-    a.store.upsert_session(session.clone()).unwrap();
+    a.save_editor(&form).unwrap();
     a.reload();
     let loaded = a.store.find_session(&session.id).unwrap();
     assert!(loaded.password.is_empty());
     assert_eq!(loaded.extra[KEY_PATH], "example.key");
     assert!(
-        matches!(authentication(loaded),Ok(SshAuth::PrivateKey{path,passphrase:Some(p)}) if path==Path::new("example.key") && p=="demo")
+        matches!(authentication(loaded,a.secrets.as_ref()),Ok(SshAuth::PrivateKey{path,passphrase:Some(p)}) if path==Path::new("example.key") && p=="demo")
     );
     let copy = duplicate(loaded.clone());
     assert_ne!(copy.id, loaded.id);
@@ -334,7 +333,7 @@ fn quick_dialog_routes_fields_to_the_visible_connection_form() {
     let f = &a.drafts[0];
     assert_eq!(f.port, "3389");
     assert!(f.path.is_empty() && f.password.is_empty());
-    assert!(f.rdp_auto_login && !f.session.drivestoredirect);
+    assert!(!f.rdp_auto_login && !f.session.drivestoredirect);
     a.change_field(Field::Port, "3390");
     a.drafts[0].rdp_auto_login = false;
     a.drafts[0].session.drivestoredirect = true;
@@ -551,8 +550,34 @@ fn ssh_loopback() {
     a.reload();
     let saved = a.store.find_session(&form.session.id).unwrap();
     assert_eq!(saved.access_time, 0);
-    assert!(saved.password.starts_with("fsv1:"));
-    assert_eq!(decode(&saved.password).as_deref(), Some("demo"));
+    assert!(saved.password.is_empty());
+    assert_eq!(
+        saved_password(saved, a.secrets.as_ref())
+            .unwrap()
+            .as_deref(),
+        Some("demo")
+    );
+    wait_for(&mut a, "first host key", |t| {
+        t.error.as_deref() == Some("等待确认 SSH 主机密钥…")
+    });
+    assert_eq!(a.dialog_name(), Some("确认 SSH 主机密钥"));
+    a.cancel_dialog();
+    assert_eq!(a.tabs[0].status, Status::Error);
+    assert!(a.read_known_hosts().unwrap().is_empty());
+    a.reconnect();
+    wait_for(&mut a, "second host key", |t| {
+        t.error.as_deref() == Some("等待确认 SSH 主机密钥…")
+    });
+    a.pending_host_keys.front_mut().unwrap().remember = false;
+    a.submit_form();
+    wait_for(&mut a, "accept once", |t| t.status == Status::Connected);
+    assert!(a.read_known_hosts().unwrap().is_empty());
+    a.reconnect();
+    wait_for(&mut a, "third host key", |t| {
+        t.error.as_deref() == Some("等待确认 SSH 主机密钥…")
+    });
+    a.submit_form();
+    println!("First-use key rejected, accepted once, then remembered");
     wait_for(&mut a, "shell, SFTP and probe", |t| {
         t.status == Status::Connected
             && t.files.remote_loaded
@@ -604,6 +629,7 @@ fn ssh_loopback() {
         first.elapsed().as_secs_f32(),
         a.tabs[0].req_id - 1
     );
+    assert_eq!(a.read_known_hosts().unwrap().len(), 1);
     let home = a.tabs[0].files.remote_dir.clone();
     let path = |name: &str| fs_panels::join_remote(&home, name);
     let missing = path(&SessionConfig::gen_id());
@@ -644,6 +670,20 @@ fn ssh_loopback() {
             .unwrap()
             .contains("mock-server"));
     }
+    let request = FileAction::DownloadRequest {
+        remote: path("readme.txt"),
+        local_dir: local.clone(),
+    };
+    fs::write(local.join("readme.txt"), b"keep me").unwrap();
+    a.tabs[0].file_action_with_policy(request.clone(), "ask");
+    a.cancel_dialog();
+    assert_eq!(fs::read(local.join("readme.txt")).unwrap(), b"keep me");
+    a.tabs[0].file_action_with_policy(request, "ask");
+    a.submit_form();
+    wait_for(&mut a, "confirmed download", |t| t.transfer_req.is_none());
+    assert!(fs::read_to_string(local.join("readme.txt"))
+        .unwrap()
+        .contains("mock-server"));
     let upload = format!("{sub}.txt");
     let another = format!("{sub} (1).txt");
     fs::write(local.join(&upload), b"round trip").unwrap();
@@ -656,6 +696,28 @@ fn ssh_loopback() {
             t.files.transfer.is_none() && found(t, file)
         });
     }
+    fs::write(local.join(&upload), b"replaced").unwrap();
+    let request = FileAction::UploadRequest {
+        local: local.join(&upload),
+        remote_dir: home.clone(),
+    };
+    a.tabs[0].file_action_with_policy(request.clone(), "ask");
+    wait_for(&mut a, "ask upload", |t| t.conflict.is_some());
+    a.cancel_dialog();
+    a.tabs[0].file_action_with_policy(request, "ask");
+    wait_for(&mut a, "confirm upload", |t| t.conflict.is_some());
+    a.submit_form();
+    wait_for(&mut a, "confirmed upload", |t| t.transfer_req.is_none());
+    fs::write(local.join(&upload), b"stub").unwrap();
+    a.tabs[0].file_action_with_policy(
+        FileAction::DownloadRequest {
+            remote: path(&upload),
+            local_dir: local.clone(),
+        },
+        "overwrite",
+    );
+    wait_for(&mut a, "overwrite download", |t| t.transfer_req.is_none());
+    assert_eq!(fs::read(local.join(&upload)).unwrap(), b"replaced");
     a.tabs[0].file_action(FileAction::DownloadRequest {
         remote: path(&another),
         local_dir: local.clone(),
@@ -681,13 +743,18 @@ fn ssh_loopback() {
     wait_for(&mut a, "reconnect", |t| {
         t.monitor.connected && t.files.remote_loaded
     });
-    println!("SFTP mkdir/rename/delete, two downloads, two uploads, byte comparison, exit + reconnect OK");
+    assert!(a.failed_transfers.is_empty());
+    println!("SFTP mkdir/rename/delete, rename/ask/overwrite transfers, byte comparison, exit + reconnect OK");
     a.close_tab(0);
     assert!(a.confirm.is_some());
     a.confirm = None;
     a.remove_tab(0);
-    form.password = "rejected-demo-value".into();
-    a.connect_session(form.finish().unwrap(), None);
+    a.connect_ssh(
+        form.finish().unwrap(),
+        None,
+        SshAuth::Password("rejected-demo-value".into()),
+        a.host_policy(),
+    );
     wait_for(&mut a, "auth failure", |t| t.status == Status::Error);
     assert!(a.tabs[0].error.is_some());
     assert!(!a.tabs[0].monitor.connected);
@@ -700,6 +767,8 @@ fn ssh_loopback() {
     a.remove_tab(0);
     let mut saved = a.store.find_session(&form.session.id).unwrap().clone();
     saved.password.clear();
+    a.secrets.delete(&password_key(&saved.id)).unwrap();
+    saved.extra.remove("credential_stored");
     saved.access_time = 0;
     a.store.upsert_session(saved.clone()).unwrap();
     a.connect_session(saved, None);
@@ -740,6 +809,12 @@ fn cli_demo_views_are_explicit_and_isolated() {
     for view in [
         "quick",
         "quick-new",
+        "quick-rdp",
+        "host-key",
+        "known-hosts",
+        "data-security",
+        "rdp-consent",
+        "quick-param",
         "sessions",
         "editor",
         "password",
@@ -762,6 +837,19 @@ fn cli_demo_views_are_explicit_and_isolated() {
                 assert!(!a.drafts[0].session.is_rdp());
                 assert_eq!(a.drafts[0].port, "22");
             }
+            "quick-rdp" => assert!(
+                a.drafts[0].session.is_rdp()
+                    && !a.drafts[0].rdp_auto_login
+                    && !a.drafts[0].session.drivestoredirect
+            ),
+            "host-key" => assert_eq!(a.dialog_name(), Some("确认 SSH 主机密钥")),
+            "known-hosts" => assert_eq!(a.dialog_name(), Some("已知主机")),
+            "data-security" => assert_eq!(a.dialog_name(), Some("数据与安全")),
+            "rdp-consent" => {
+                assert_eq!(a.dialog_name(), Some("远程桌面连接授权"));
+                a.approve_rdp(true);
+            }
+            "quick-param" => assert_eq!(a.dialog_name(), Some("输入命令参数")),
             "sessions" => assert!(a.show_sessions && a.store.sessions().len() >= 4),
             "editor" => assert!(a.editor.is_some()),
             "password" => assert!(a.password.is_some()),

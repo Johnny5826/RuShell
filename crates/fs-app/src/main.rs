@@ -10,6 +10,7 @@ mod forms;
 mod layout;
 mod panels;
 mod rdp;
+mod security;
 mod sessions;
 #[cfg(test)]
 mod tests;
@@ -70,8 +71,9 @@ RuShell [--data-dir DIR] [--demo] [--demo-rdp] [--demo-rdp-edit] [--demo-view PA
   --demo            离线 SSH 终端演示
   --demo-rdp        Windows 远程演示，不启动 mstsc，不写系统凭据
   --demo-rdp-edit   同时打开 Windows 远程设置
-  --demo-view PAGE  quick | quick-new | sessions | settings | data-dir | editor | password | rdp | rdp-edit | monitor | files
-  --demo-connect    连接本机 127.0.0.1:2222 的 mock_server
+  --demo-view PAGE  quick | quick-new | quick-rdp | sessions | settings | data-dir | editor | password | rdp | rdp-edit | monitor | files
+                    host-key | rdp-consent | known-hosts | data-security | quick-param
+  --demo-connect    连接本机 127.0.0.1:2222 的 mock_server，仅本次回环测试自动接受新主机
 
 --demo-view、--demo-connect 与 RDP 演示在未指定数据目录时使用独立临时目录。演示标签之外打开的真实会话仍使用系统服务。",
             env!("CARGO_PKG_VERSION")

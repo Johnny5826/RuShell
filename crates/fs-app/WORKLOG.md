@@ -146,3 +146,25 @@
 使用独立数据目录和真实 GPUI 窗口截取 `docs/screenshots/settings.png`、`docs/screenshots/data_dir_dialog.png`，均为 1895 × 1018。PrintWindow 去除窗口外侧黑边并保留 38 像素标题栏。Windows OCR 与像素检查覆盖路径、三个设置按钮、版本、确认说明和底部操作区。设置页路径文字与「更改…」文字之间留有 48 像素空隙，1280 × 800 客户区长路径省略时按钮仍可见。确认框的长路径可换行。
 
 实测 Windows 文件夹选择框从当前目录打开，取消后路径不变。选择已有配置的临时目录显示不覆盖提示，Esc 返回设置。示例确认框勾选区域的蓝色像素从 332 降至 0，提交后显示演示提示。真实目录写入与重启行为由隔离测试覆盖，没有对真实用户数据执行切换。README、架构文档已同步。未改安装器或分发包，未进行真实远程桌面登录。
+
+## 0.2.0 安全加固
+
+- 已更新 workspace 版本和 fs-core 配置、RDP 默认值、数据标记。进行中为凭据集成、SSH 确认和 RDP 授权。随后实现历史、文件传输、清单、演示截图和全量验证。截图受写入范围限制，位于 crates/fs-app/screenshots。
+- fs-core 16 项通过。已接入系统凭据、旧格式迁移、保存回滚、数据切换和删除清理，SSH 事件队列及 RDP 请求授权已落盘。正在接入设置和模态框、更新测试；尚未全量构建。
+- 已接入历史开关、运行时参数、上传下载同名策略、失败传输记录、数据与安全清单和演示入口。下载通过同目录临时文件和 persist_noclobber 保护并发目标。上传使用后端当前列表再选名，仍存在列表返回与远端写入之间的竞争窗口。正在编译依赖；下一步补传输测试和清单测试、更新发布文档和真实窗口截图，最后验证全工作区。
+- 已新增冲突选择、并发下载保护、失败记录上限、按请求号匹配、历史与清理测试。README、ARCHITECTURE、RELEASE 和本地脚本已切换 0.2.0，PowerShell 解析脚本 0 错误。依赖已补齐，构建与测试进行中。
+- 在授权的 target/tmp 目录准备实窗截图、回环验证脚本。构建中，仅 fs-core 独立测试已完成，尚待获取 fs-app 和全工作区最终结果。
+- 首次 fs-app 测试 69 项通过、0 失败、1 项回环测试按设计忽略。回环测试扩展为拒绝、仅本次接受、记住主机，以及传输自动重命名、询问取消与覆盖后的字节校验。已跟进并行发布工作流的七个附件、SBOM 和构建来源证明。
+- 首轮 cargo test --workspace --locked 全绿（包含临时目录的真实 DPAPI 写读和损坏检测），cargo build -p fs-app --locked、cargo build -p fs-ssh --example mock_server --locked 通过。获取真实窗口时首次抓到无效尺寸，改用按进程和标题查找窗口。尚待回环、Clippy、截图验收。
+- 11 张 120 DPI 的 PrintWindow 实窗截图已写入 crates/fs-app/screenshots，均为 1895 × 1018。OCR 验证主机指纹、RDP 关闭状态、授权选项、设置版本和清单。首次回环全部通过。全工作区 Clippy 在 fs-term/src/margin.rs:93 报 sliced_string_as_bytes，未改其他成员文件；fs-app 和 fs-core 的 --no-deps 严格检查单独通过。已补延迟事件防护、凭据写入失败强制提示、表单冲突及回滚验证。
+- 第二轮工作区测试通过，fs-app 70 项通过、1 项另跑。全工作区 Clippy 重试仍停在 fs-term/src/margin.rs:93。正在补充临时目录真实客户端迁移验证和最终检查。
+
+### 0.2.0 最终验收
+
+- SEC-01 的凭据迁移、表单保存回滚、复制删除和目录迁移，SEC-04 的主机确认与已知主机管理，SEC-03/07 的 RDP 安全默认与连接授权，SEC-02 的命令隐私，SEC-06 的传输策略与失败记录，SEC-08 的数据清单和目录标记均已接入。
+- `cargo test --workspace --locked` 通过 213 项，0 失败，其中 fs-app 70 项、fs-core 17 项。唯一默认忽略的测试通过 `cargo test -p fs-app --locked ssh_loopback -- --ignored --nocapture` 另跑，1 项通过。mock 使用 127.0.0.1:2222 及独立目录，运行后已关闭。
+- 终端成员更新后，`cargo clippy --workspace --all-targets --locked -- -D warnings` 退出码 0，解决前述临时阻塞。Cargo 仍提示 fs-core 和 fs-term 清单里的 thiserror 未使用。未修改其他成员代码。
+- `cargo fmt --all -- --check`、`cargo build -p fs-app --locked`、`git diff --check` 通过。工作区成员和客户端 --help 均为 0.2.0。本地文档链接无缺失，安装脚本通过语法解析。因 dist 不在本次写入范围，未生成安装包。
+- Windows 客户端在隔离目录两次启动验证旧记录迁移。会话只留标记，索引含两个键，两个 DPAPI 文件重启前后哈希一致，未检出原文或 fsv1。真实用户数据目录的文件哈希和时间戳无变化，没有生成 secrets 或 data-location.txt。
+- 实窗截图位于 `crates/fs-app/screenshots/`，包含 settings、data_dir_dialog、data_security、host_key_dialog、known_hosts、password_prompt、quick_connect_dialog_rdp、quick_param、rdp、rdp_consent 和 rdp_editor。均为 PNG，OCR 与像素检查覆盖设置版本、安全提示及主要操作位置。未写入只读的 docs/screenshots。
+- 未实测 macOS 钥匙串、真实 mstsc 登录与 TERMSRV 写删、真实输入法残留。上传以传输前目录为准，服务器并发创建同名文件仍可能发生竞争。未提交 Git。

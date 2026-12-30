@@ -35,7 +35,9 @@ try {
         throw 'Rebuild the RuShell client before staging the installer.'
     }
     $dist = Join-Path $root 'dist'
-    $payload = Join-Path $dist 'payload'
+    $clientVersion = $client.VersionInfo.ProductVersion
+    if ($clientVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing client version resource.' }
+    $payload = Join-Path $dist "payload-$clientVersion"
     foreach ($path in $dist, $payload, (Join-Path $root 'assets')) {
         if ((Test-Path -LiteralPath $path) -and
             ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -47,7 +49,7 @@ try {
     }
     if (Test-Path -LiteralPath $payload) {
         $actual = (Resolve-Path -LiteralPath $payload).ProviderPath
-        if ($actual -ne [IO.Path]::GetFullPath((Join-Path $root 'dist\payload'))) {
+        if ($actual -ne [IO.Path]::GetFullPath((Join-Path $root "dist\payload-$clientVersion"))) {
             throw "Unexpected staging location $actual"
         }
         if (Get-ChildItem -LiteralPath $actual -Recurse -Force -Attributes ReparsePoint) {

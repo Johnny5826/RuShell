@@ -4,7 +4,8 @@ use crate::rdp::RdpTab;
 use fs_core::{parse_probe, SessionConfig};
 use fs_panels::{FileManagerState, MonitorData};
 use fs_ssh::{
-    BackendCommand as Cmd, BackendEvent as Event, ConnectionHandle, SshParams, PROBE_COMMAND,
+    BackendCommand as Cmd, BackendEvent as Event, ConnectionHandle, HostKeyPolicy, SshAuth,
+    SshParams, PROBE_COMMAND,
 };
 use fs_term::{TermEncoding, Terminal};
 use std::{
@@ -12,6 +13,24 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+
+pub struct HostKeyPrompt {
+    pub tab_id: u64,
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub remember: bool,
+}
+
+impl HostKeyPrompt {
+    pub fn decision(&self, accept: bool) -> Cmd {
+        Cmd::HostKeyDecision {
+            accept,
+            remember: accept && self.remember,
+        }
+    }
+}
 
 const INTERVAL: Duration = Duration::from_secs(2);
 
@@ -80,6 +99,7 @@ pub struct TerminalTab {
     pub monitor: MonitorData,
     pub show_monitor: bool,
     pub connection: Option<ConnectionHandle>,
+    pub host_prompt: Option<HostKeyPrompt>,
     pub shell_requested: bool,
     pub req_id: u64,
     pub probe_req: Option<u64>,
@@ -87,7 +107,10 @@ pub struct TerminalTab {
     pub transfer_req: Option<u64>,
     pub list_req: Option<u64>,
     pub pending_ops: HashSet<u64>,
-    pub pending_upload: Option<std::path::PathBuf>,
+    pub pending_upload: Option<&'static str>,
+    pub active_transfer: Option<crate::files::TransferJob>,
+    pub conflict: Option<crate::files::TransferJob>,
+    pub failures: Vec<crate::files::FailedTransfer>,
     pub refresh_pending: bool,
 }
 impl TerminalTab {
@@ -111,6 +134,7 @@ impl TerminalTab {
             monitor,
             show_monitor: false,
             connection: None,
+            host_prompt: None,
             shell_requested: false,
             req_id: 1,
             probe_req: None,
@@ -119,6 +143,9 @@ impl TerminalTab {
             list_req: None,
             pending_ops: HashSet::new(),
             pending_upload: None,
+            active_transfer: None,
+            conflict: None,
+            failures: Vec::new(),
             refresh_pending: false,
         }
     }
@@ -135,12 +162,14 @@ impl TerminalTab {
         if let Some(conn) = self.connection.take() {
             conn.send(Cmd::Disconnect);
         }
+        self.abort_transfer(&reason);
         self.status = status;
         self.error = Some(reason);
         self.monitor.reset();
         self.monitor.connected = false;
         self.probe_req = None;
         self.shell_requested = false;
+        self.host_prompt = None;
         self.transfer_req = None;
         self.list_req = None;
         self.pending_ops.clear();
@@ -195,8 +224,24 @@ impl TerminalTab {
             self.probe_req = Some(req_id);
         }
     }
-    fn handle(&mut self, event: Event, now: Instant) {
+    pub(crate) fn handle(&mut self, event: Event, now: Instant) {
         match event {
+            Event::HostKeyUnknown {
+                host,
+                port,
+                key_type,
+                fingerprint,
+            } if self.status == Status::Connecting => {
+                self.host_prompt = Some(HostKeyPrompt {
+                    tab_id: self.id,
+                    host,
+                    port,
+                    key_type,
+                    fingerprint,
+                    remember: true,
+                });
+                self.error = Some("等待确认 SSH 主机密钥…".into());
+            }
             Event::Connected { .. }
                 if !self.shell_requested && self.status == Status::Connecting =>
             {
@@ -302,21 +347,64 @@ impl RuShellApp {
                 }
             }
         }
-        live
+        for tab in &mut self.tabs {
+            if let Some(prompt) = tab.host_prompt.take() {
+                self.pending_host_keys.push_back(prompt);
+                live = true;
+            }
+        }
+        self.pending_host_keys.retain(|p| {
+            p.tab_id == 0
+                || self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == p.tab_id && t.status == Status::Connecting)
+        });
+        self.flush_failures() || live
+    }
+
+    pub fn decide_host_key(&mut self, accept: bool) {
+        let Some(prompt) = self.pending_host_keys.pop_front() else {
+            return;
+        };
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == prompt.tab_id && t.status == Status::Connecting)
+        {
+            tab.error = None;
+            tab.enqueue(prompt.decision(accept));
+            if !accept {
+                tab.end(Status::Error, "已拒绝 SSH 主机密钥".into());
+            }
+        }
+    }
+
+    pub fn host_policy(&self) -> HostKeyPolicy {
+        use fs_core::config::*;
+        match normalize_host_key_policy(&self.config.host_key_policy) {
+            HOST_KEY_STRICT => HostKeyPolicy::Strict,
+            HOST_KEY_ACCEPT_NEW => HostKeyPolicy::AcceptNew,
+            _ => HostKeyPolicy::Ask,
+        }
     }
     pub fn connect_session(&mut self, session: SessionConfig, replace: Option<u64>) {
         if session.is_rdp() {
-            self.connect_rdp(session, replace);
+            self.request_rdp_connection(session, replace);
             return;
         }
         if let Err(e) = valid_endpoint(&session) {
             self.notify(e);
             return;
         }
-        let auth = match authentication(&session) {
+        let auth = match authentication(&session, self.secrets.as_ref()) {
             Ok(auth) => auth,
             Err(Credentials::Password) => {
                 self.password = Some((session, String::new(), false, replace));
+                return;
+            }
+            Err(Credentials::SecretError(e)) => {
+                self.notify(e);
                 return;
             }
             Err(Credentials::KeyPath) => {
@@ -327,8 +415,25 @@ impl RuShellApp {
                 return;
             }
         };
+        self.connect_ssh(session, replace, auth, self.host_policy());
+    }
+    pub fn connect_ssh(
+        &mut self,
+        mut session: SessionConfig,
+        replace: Option<u64>,
+        auth: SshAuth,
+        policy: HostKeyPolicy,
+    ) {
+        if let Err(e) = valid_endpoint(&session) {
+            self.notify(e);
+            return;
+        }
+        // Do not keep legacy/one-off credentials alive on terminal tabs.
+        session.password.clear();
+        session.extra.remove("private_key_passphrase");
         let mut params = SshParams::new(&session.host, session.port, &session.user_name, "");
         params.auth = auth;
+        params.host_key_policy = policy;
         params.known_hosts_path = Some(self.paths.known_hosts_path.clone());
         let id = replace.unwrap_or_else(|| self.id());
         let mut tab = TerminalTab::new(
@@ -345,9 +450,11 @@ impl RuShellApp {
             self.drafts.remove(self.active - self.tabs.len());
         }
         self.active = if let Some(index) = self.tabs.iter().position(|t| Some(t.id) == replace) {
+            self.pending_host_keys.retain(|p| Some(p.tab_id) != replace);
             let mut replaced = std::mem::replace(&mut self.tabs[index], tab);
             if replaced.connection.is_some() {
                 replaced.end(Status::Disconnected, "已重连".into());
+                self.tabs[index].failures.append(&mut replaced.failures);
             }
             if let Some(rdp) = &replaced.rdp {
                 self.cleanup_rdp_file(&rdp.rdp_file);
@@ -373,7 +480,7 @@ impl RuShellApp {
                 .find_session(&tab.session.id)
                 .unwrap_or(&tab.session)
                 .clone();
-            self.connect_rdp_with(session, Some(id), true);
+            self.connect_rdp_with(session, Some(id), true, false);
         } else {
             let session = self
                 .store
@@ -386,6 +493,43 @@ impl RuShellApp {
         }
     }
     pub fn send_command(&mut self, command: &str, all: bool, force_cr: bool) -> usize {
+        self.dispatch_command(command, all, force_cr, self.config.save_command_history)
+    }
+
+    pub fn clear_history(&mut self) {
+        self.config.cmd_history.clear();
+        self.sync_history();
+        self.notify(if self.config.save_command_history {
+            "已清空命令历史"
+        } else {
+            "已关闭并清空命令历史"
+        });
+        self.save();
+    }
+
+    pub fn toggle_history(&mut self) {
+        self.config.save_command_history = !self.config.save_command_history;
+        if self.config.save_command_history {
+            self.save();
+        } else {
+            self.clear_history();
+        }
+    }
+
+    fn sync_history(&mut self) {
+        for tab in &mut self.tabs {
+            tab.monitor.set_cmd_history(&self.config.cmd_history);
+        }
+        self.idle_monitor.set_cmd_history(&self.config.cmd_history);
+    }
+
+    pub fn dispatch_command(
+        &mut self,
+        command: &str,
+        all: bool,
+        force_cr: bool,
+        record: bool,
+    ) -> usize {
         let command = command.trim_end_matches(['\r', '\n']);
         if command.trim().is_empty() {
             return 0;
@@ -394,7 +538,7 @@ impl RuShellApp {
             self.notify("当前页不是终端");
             return 0;
         }
-        let mut text = command.to_string();
+        let mut text = zeroize::Zeroizing::new(command.to_string());
         if force_cr || self.config.command_input.append_cr {
             text.push('\r');
         }
@@ -411,15 +555,14 @@ impl RuShellApp {
             self.notify("没有已连接的终端");
             return 0;
         }
-        let history = &mut self.config.cmd_history;
-        history.retain(|c| c != command);
-        history.insert(0, command.to_owned());
-        history.truncate(200);
-        for tab in &mut self.tabs {
-            tab.monitor.set_cmd_history(history);
+        if record && self.config.save_command_history {
+            let history = &mut self.config.cmd_history;
+            history.retain(|c| c != command);
+            history.insert(0, command.to_owned());
+            history.truncate(200);
+            self.sync_history();
+            self.save();
         }
-        self.idle_monitor.set_cmd_history(history);
-        self.save();
         if force_cr || all {
             self.notify(format!("已发送至 {count} 个会话"));
         }

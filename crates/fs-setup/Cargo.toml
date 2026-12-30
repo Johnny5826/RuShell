@@ -8,6 +8,7 @@ license.workspace = true
 flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
+dirs = "6"
 fs-ui-kit = { path = "../fs-ui-kit" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"

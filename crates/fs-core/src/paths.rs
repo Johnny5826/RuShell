@@ -5,6 +5,7 @@ use std::{
     path::{absolute, Path, PathBuf},
 };
 
+pub const DATA_MARKER: &str = ".rushell-data";
 const LOCATION_FILE: &str = "data-location.txt";
 
 pub fn read_data_location(anchor_dir: &Path) -> Option<PathBuf> {
@@ -147,12 +148,21 @@ impl AppPaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<(), String> {
-        for dir in [
-            &self.root,
-            &self.conn_dir,
-            self.known_hosts_path.parent().unwrap_or(&self.root),
-        ] {
+        for dir in [&self.root, &self.conn_dir] {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+        }
+        // A broken credentials backend must not block startup. The system store
+        // performs its own validation and reports an unavailable backend to the UI.
+        let _ = fs::create_dir_all(self.root.join("secrets"));
+        let marker = self.root.join(DATA_MARKER);
+        match fs::File::create_new(&marker) {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(b"RuShell data directory\n")
+                    .map_err(|e| e.to_string())?;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && marker.is_file() => {}
+            Err(e) => return Err(format!("{}: {e}", marker.display())),
         }
         Ok(())
     }
@@ -162,6 +172,19 @@ impl AppPaths {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn unavailable_secret_directory_does_not_prevent_loading_sessions() {
+        let root = tempdir().unwrap();
+        let paths = AppPaths::resolve_with_anchor(Some(root.path()), root.path());
+        fs::write(root.path().join("secrets"), "unavailable").unwrap();
+        paths.ensure_dirs().unwrap();
+        assert!(paths.conn_dir.is_dir() && paths.root.join(DATA_MARKER).is_file());
+        assert_eq!(
+            fs::read(root.path().join("secrets")).unwrap(),
+            b"unavailable"
+        );
+    }
 
     #[test]
     fn location_file_ignores_invalid_text_and_removal_is_idempotent() {

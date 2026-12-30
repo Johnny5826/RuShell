@@ -1,5 +1,28 @@
 # fs-ssh 开发记录
 
+## 2026-12-30 · 0.2.0 主机密钥确认与 Shell 背压
+
+公开类型、函数签名、事件顺序及接入细节见 [API.md](API.md)。下文 2026-12-28 各节记录历史行为，其中关于无界 Shell 输出及默认信任新主机的描述已由本次变更取代。
+
+- SEC-04 由 `src/lib.rs`、`src/connection.rs` 和 `src/host_key.rs` 实现。默认 `Ask`，握手在认证之前等待一次答复，120 秒确认时间独立于连接超时。拒绝和超时只报告一次致命错误，主动取消会释放握手。接受时在进程内锁下再次核对文件，避免并发确认覆盖已有记录。列出和精确删除支持带方括号或裸写的 IPv6，删除通过同目录临时文件原子替换。
+- SEC-05 由 `src/shell_buffer.rs`、`src/channels.rs` 和 `src/connection.rs` 实现。4 MiB 字节队列满后暂停读取 Shell 通道，每次轮询优先交付控制事件，随后单次最多取 64 KiB 并唤醒读端。正常退出先排空再报告 `ShellClosed`。断开会取消阻塞任务。Exec 仍限 25 秒和合计 8 MiB。`src/sftp.rs` 仅适配请求确认函数，沿用原 SFTP 行为。
+- `tests/loopback.rs` 和 `tests/support/mod.rs` 覆盖并发确认、仅本次、拒绝、取消、确认期间密钥变化、记录损坏、12 MiB 普通与扩展输出交替传输、远端停写、满缓冲时 Exec/SFTP 控制事件优先、断开及退出码先于尾部数据。单测还覆盖真实握手确认超时、合并消息跨越上限、精确删除与原始字节保留。示例自测核对本次生成的主机指纹再确认。
+
+在 Windows 工作区根目录验证。首次 `--locked` 遇到并行清单与锁文件不同步，已运行 Cargo 离线检查，未手工编辑根锁文件。部分早期命令在 600000 ms 处超时。先用本 crate 的独立目录验证，再保留指定的 `CARGO_TARGET_DIR=crates/fs-app/target` 并把中间构建目录放在 `crates/fs-ssh/target` 下复核。最终结果如下。
+
+| 验证 | 结果 |
+| --- | --- |
+| `cargo test -p fs-ssh --locked` | 11 项单测、24 项回环通过，文档测试 0，失败 0，忽略 0 |
+| `cargo test -p fs-ssh --example mock_server --locked` | 3 项通过 |
+| `cargo build -p fs-ssh --example mock_server --locked` | 通过 |
+| `cargo clippy -p fs-ssh --all-targets --locked -- -D warnings` | 通过 |
+| `cargo fmt --all -- --check` 和 `cargo fmt -p fs-ssh -- --check` | 均通过 |
+| 串行回环复跑和示例 `--selftest` | 24 项再次通过，示例输出 `MOCK_SSH_SELFTEST_OK` |
+
+共 38 项不同测试通过。本次仅验证本机 russh 回环和模拟服务器。Unix 新文件权限断言受 `cfg(unix)` 保护，未在本机执行。已知主机锁只在进程内生效。4 MiB 指应用层 Shell 队列，协议窗口和当前读取块另计。
+
+## 2026-12-28 历史记录
+
 2026-12-28，Windows x86_64-pc-windows-gnu，Rust / Cargo 1.101.0。
 
 ## 交付与接口

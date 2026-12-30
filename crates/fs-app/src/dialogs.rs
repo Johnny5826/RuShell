@@ -1,16 +1,16 @@
+use crate::security::{policy_label, HOST_POLICIES, TRANSFER_POLICIES};
 use crate::{
     app::{now_secs, Confirm, RuShellApp},
-    credentials::{encode, AfterSave, Form},
+    credentials::{passphrase_key, password_key, save_form_credentials, AfterSave, Form},
     rdp::credential_targets,
 };
 use fs_core::{format_bytes, SessionConfig};
 use std::collections::HashSet;
-use std::fs;
 fn bytes(kb: u64) -> String {
     format_bytes(kb.saturating_mul(1024))
 }
 impl RuShellApp {
-    fn rdp_sessions_in_folder(&self, id: &str) -> Vec<SessionConfig> {
+    fn sessions_in_folder(&self, id: &str) -> Vec<SessionConfig> {
         let mut folders = vec![id.to_owned()];
         let mut seen = HashSet::new();
         let mut index = 0;
@@ -30,16 +30,22 @@ impl RuShellApp {
         self.store
             .sessions()
             .iter()
-            .filter(|session| {
-                session.is_rdp() && folders.iter().any(|folder| folder == &session.parent_id)
-            })
+            .filter(|session| folders.iter().any(|folder| folder == &session.parent_id))
             .cloned()
             .collect()
     }
 
-    fn cleanup_deleted_rdp_sessions(&mut self, removed: &[SessionConfig]) {
+    fn cleanup_deleted_sessions(&mut self, removed: &[SessionConfig]) {
         let mut targets = Vec::new();
         for session in removed {
+            for key in [password_key(&session.id), passphrase_key(&session.id)] {
+                if let Err(e) = self.secrets.delete(&key) {
+                    self.notify(format!("会话已删除，但清除系统凭据失败 · {e}"));
+                }
+            }
+            if !session.is_rdp() {
+                continue;
+            }
             let still_referenced = self.store.sessions().iter().any(|other| {
                 other.is_rdp() && other.host == session.host && other.port == session.port
             });
@@ -51,11 +57,7 @@ impl RuShellApp {
             }
 
             let path = crate::rdp::rdp_file_path(&self.paths.root, session);
-            if let Err(e) = fs::remove_file(path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    self.notify(format!("清理 .rdp 文件失败 · {e}"));
-                }
-            }
+            self.cleanup_rdp_file(&path);
         }
         for pair in targets {
             if self.credential_store.delete(&pair).is_err() {
@@ -70,11 +72,12 @@ impl RuShellApp {
         let credentials_changed = !form.demo_rdp
             && old.is_rdp()
             && (!session.is_rdp()
+                || form.clear_password
                 || old.host != session.host
                 || old.port != session.port
                 || (crate::rdp::auto_login(old) && !crate::rdp::auto_login(&session))
                 || (old.user_name != session.user_name && form.password.is_empty()));
-        self.store.upsert_session(session.clone())?;
+        let session = save_form_credentials(&mut self.store, self.secrets.as_ref(), form, session)?;
         self.expanded.insert(session.parent_id.clone());
         self.selected = session.id.clone();
         if credentials_changed
@@ -93,7 +96,7 @@ impl RuShellApp {
         Ok(())
     }
     pub fn submit_password(&mut self) {
-        let Some((mut session, text, remember, replace)) = self.password.take() else {
+        let Some((session, text, remember, replace)) = self.password.take() else {
             return;
         };
         if text.is_empty() {
@@ -101,13 +104,24 @@ impl RuShellApp {
             self.password = Some((session, text, remember, replace));
             return;
         }
-        session.password = encode(&text);
-        if remember {
-            if let Err(e) = self.store.upsert_session(session.clone()) {
-                self.notify(format!("无法保存密码 · {e}"));
+        let session = if remember {
+            match self.save_prompt_password(session.clone(), &text) {
+                Ok(saved) => saved,
+                Err(e) => {
+                    self.password = Some((session, text, remember, replace));
+                    self.notify(format!("无法保存密码 · {e}"));
+                    return;
+                }
             }
-        }
-        self.connect_session(session, replace);
+        } else {
+            session
+        };
+        self.connect_ssh(
+            session,
+            replace,
+            fs_ssh::SshAuth::Password(text),
+            self.host_policy(),
+        );
     }
     fn question(&self, target: &Confirm) -> String {
         match target {
@@ -133,6 +147,7 @@ impl RuShellApp {
                     .map(|f| f.name.as_str())
                     .unwrap_or("")
             ),
+            Confirm::ClearSecrets => "清除当前数据目录的全部会话密码、私钥口令和历史凭据？此操作无法撤销。不会清除 Windows TERMSRV 凭据或其他目录的备份。".into(),
             Confirm::Command(_, _) => "删除这条快捷命令？".to_owned(),
         }
     }
@@ -152,24 +167,24 @@ impl RuShellApp {
                 let removed = self
                     .store
                     .find_session(&id)
-                    .filter(|session| session.is_rdp())
                     .cloned()
                     .into_iter()
                     .collect::<Vec<_>>();
                 let result = self.store.delete_session(&id);
                 if result.is_ok() {
-                    self.cleanup_deleted_rdp_sessions(&removed);
+                    self.cleanup_deleted_sessions(&removed);
                 }
                 result
             }
             Confirm::Folder(id) => {
-                let removed = self.rdp_sessions_in_folder(&id);
+                let removed = self.sessions_in_folder(&id);
                 let result = self.store.delete_folder(&id);
                 if result.is_ok() {
-                    self.cleanup_deleted_rdp_sessions(&removed);
+                    self.cleanup_deleted_sessions(&removed);
                 }
                 result
             }
+            Confirm::ClearSecrets => self.clear_secrets(),
             Confirm::Command(g, c) => {
                 let Some(group) = self.config.quick_commands.get_mut(g) else {
                     return self.notify("快捷命令分组不存在");
@@ -198,8 +213,18 @@ use gpui::{prelude::*, *};
 
 impl RuShellApp {
     pub fn dialog_name(&self) -> Option<&'static str> {
-        if self.confirm.is_some() {
+        if !self.pending_host_keys.is_empty() {
+            Some("确认 SSH 主机密钥")
+        } else if self.confirm.is_some() {
             Some("确认操作")
+        } else if self.pending_rdp.is_some() {
+            Some("远程桌面连接授权")
+        } else if self.pending_conflict().is_some() {
+            Some("确认覆盖同名文件")
+        } else if self.known_hosts.is_some() {
+            Some("已知主机")
+        } else if self.inventory.is_some() {
+            Some("数据与安全")
         } else if self.data_dir_dialog.is_some() {
             Some("更改数据目录")
         } else if let Some(f) = &self.editor {
@@ -222,6 +247,8 @@ impl RuShellApp {
             } else {
                 "重命名文件夹"
             })
+        } else if self.quick_input.is_some() {
+            Some("输入命令参数")
         } else if self.command_editor.is_some() {
             Some("快捷命令")
         } else if self.settings {
@@ -235,10 +262,31 @@ impl RuShellApp {
         }
     }
     pub fn cancel_dialog(&mut self) {
-        if self.confirm.take().is_some()
+        if !self.pending_host_keys.is_empty() {
+            self.decide_host_key(false);
+            return;
+        }
+        if self.confirm.take().is_some() || self.pending_rdp.take().is_some() {
+            return;
+        }
+        if self.pending_conflict().is_some() {
+            self.resolve_conflict(false);
+            return;
+        }
+        if self.known_hosts.take().is_some() {
+            if self.inventory.is_some() {
+                self.show_inventory();
+            }
+            return;
+        }
+        if self.inventory.take().is_some()
             || self.data_dir_dialog.take().is_some()
             || self.editor.take().is_some()
-            || self.password.take().is_some()
+            || self.quick_input.take().is_some()
+            || self.password.take().is_some_and(|(_, mut value, _, _)| {
+                zeroize::Zeroize::zeroize(&mut value);
+                true
+            })
         {
             return;
         }
@@ -256,8 +304,16 @@ impl RuShellApp {
         self.settings = false;
     }
     pub fn submit_form(&mut self) {
-        if let Some(target) = self.confirm.take() {
+        if !self.pending_host_keys.is_empty() {
+            self.decide_host_key(true);
+        } else if let Some(target) = self.confirm.take() {
             self.confirm_action(target);
+        } else if self.pending_rdp.is_some() {
+            self.approve_rdp(true);
+        } else if self.pending_conflict().is_some() {
+            self.resolve_conflict(true);
+        } else if self.known_hosts.is_some() || self.inventory.is_some() {
+            self.cancel_dialog();
         } else if let Some(dialog) = self.data_dir_dialog.take() {
             if dialog.preview {
                 self.notify("演示模式，数据目录未更改");
@@ -297,6 +353,8 @@ impl RuShellApp {
                     self.folder = Some(f);
                 }
             }
+        } else if self.quick_input.is_some() {
+            self.submit_quick_input();
         } else if let Some((g, index, mut cmd)) = self.command_editor.take() {
             if cmd.name.trim().is_empty() || cmd.command.trim().is_empty() {
                 self.notify("请输入名称和命令");
@@ -351,109 +409,180 @@ impl AppView {
     }
     pub fn dialog(&mut self, title: &'static str, w: &Window, cx: &mut Context<Self>) -> Div {
         let a = &self.model;
-        let (width, submit, body) =
-            if let Some(target) = &a.confirm {
-                (386., "确定", div().py(px(8.)).child(a.question(target)))
-            } else if let Some(dialog) = &a.data_dir_dialog {
-                let directory = |name: &'static str, path: &std::path::Path| {
-                    row()
-                        .items_start()
-                        .gap(px(14.))
-                        .child(muted(name).flex_none())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_color(P::accent())
-                                .child(path.display().to_string()),
-                        )
-                };
-                let mut body = col()
-                    .gap(px(12.))
-                    .child(directory("当前目录", &a.paths.root))
-                    .child(directory("目标目录", &dialog.target))
-                    .child(div().h(px(1.)).bg(P::border()));
-                if dialog.existing {
-                    body = body.child(div().child(
+        let (width, submit, body) = if !a.pending_host_keys.is_empty() {
+            (584., "接受", self.host_key_panel(cx))
+        } else if let Some(target) = &a.confirm {
+            (386., "确定", div().py(px(8.)).child(a.question(target)))
+        } else if let Some(pending) = &a.pending_rdp {
+            (
+                564.,
+                if pending.password.is_some() {
+                    "允许保存并连接"
+                } else {
+                    "继续连接"
+                },
+                self.rdp_consent_panel(),
+            )
+        } else if let Some(job) = a.pending_conflict() {
+            let (direction, target) = match job.direction {
+                fs_panels::TransferDir::Download => ("下载", job.local.display().to_string()),
+                fs_panels::TransferDir::Upload => ("上传", job.remote.clone()),
+            };
+            (
+                512.,
+                "覆盖",
+                col()
+                    .gap(px(10.))
+                    .child(div().child(format!("{direction}目标已存在")))
+                    .child(div().bg(P::panel()).p(px(9.)).child(target))
+                    .child(
+                        div()
+                            .text_color(P::error())
+                            .child("覆盖将替换原有内容，无法撤销。"),
+                    ),
+            )
+        } else if a.known_hosts.is_some() {
+            (648., "关闭", self.known_hosts_panel(cx))
+        } else if a.inventory.is_some() {
+            (720., "关闭", self.inventory_panel(cx))
+        } else if let Some(dialog) = &a.data_dir_dialog {
+            let directory = |name: &'static str, path: &std::path::Path| {
+                row()
+                    .items_start()
+                    .gap(px(14.))
+                    .child(muted(name).flex_none())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_color(P::accent())
+                            .child(path.display().to_string()),
+                    )
+            };
+            let mut body = col()
+                .gap(px(12.))
+                .child(directory("当前目录", &a.paths.root))
+                .child(directory("目标目录", &dialog.target))
+                .child(div().h(px(1.)).bg(P::border()));
+            if dialog.existing {
+                body = body
+                    .child(div().child(
                         "目标目录已有 RuShell 数据，将直接使用其中的配置与会话，不会覆盖。",
                     ));
-                } else {
-                    body = body
-                        .child(
-                            check(
-                                "migrate-data",
-                                "将现有会话、配置、主机密钥与远程桌面连接文件复制到新目录",
-                                dialog.migrate,
-                            )
-                            .on_click(act(cx, |v| {
-                                if let Some(d) = v.model.data_dir_dialog.as_mut() {
-                                    d.migrate = !d.migrate;
-                                }
-                            })),
-                        )
-                        .child(
-                            div()
-                                .text_color(P::muted())
-                                .child("原目录文件保留，不复制下载内容。取消勾选将使用默认配置。"),
-                        );
-                }
-                (552., "更改", body)
-            } else if a.editor.is_some() {
-                (508., "保存", self.connection_form(true, cx))
-            } else if let Some((session, text, remember, _)) = &a.password {
-                let body = col()
-                    .gap(px(10.))
-                    .child(heading(session.addr()))
-                    .when(session.is_legacy_encrypted_password(), |d| {
-                        d.child(
-                            div()
-                                .text_color(P::warning())
-                                .child("旧版密码无法直接使用，请重新输入。"),
-                        )
-                    })
-                    .child(self.fields.input(Field::Prompt, text, "请输入密码", cx))
-                    .child(
-                        check("save-secret", "保存到此会话（仅本地混淆）", *remember).on_click(
-                            act(cx, |v| {
-                                let p = v.model.password.as_mut().unwrap();
-                                p.2 = !p.2;
-                            }),
-                        ),
-                    );
-                (386., "连接", body)
-            } else if a.quick_dialog_open() {
-                (476., "连接", self.connection_form(false, cx))
-            } else if let Some(f) = &a.folder {
-                (
-                    356.,
-                    "保存",
-                    div().child(self.fields.input(Field::Folder, &f.name, "文件夹名称", cx)),
-                )
-            } else if let Some((g, _, cmd)) = &a.command_editor {
-                let body = col()
-                    .gap(px(10.))
-                    .child(form_row(
-                        "分组",
-                        label(a.config.quick_commands[*g].name.clone()),
-                    ))
-                    .child(form_row(
-                        "名称",
-                        self.fields
-                            .input(Field::QuickName, &cmd.name, "快捷命令名称", cx),
-                    ))
-                    .child(form_row(
-                        "命令",
-                        self.fields
-                            .input(Field::QuickText, &cmd.command, "输入命令", cx),
-                    ));
-                (468., "保存", body)
-            } else if a.settings {
-                (596., "完成", self.settings(cx))
-            } else if a.system_info {
-                (552., "关闭", self.system_info())
             } else {
-                (448., "关闭", help())
-            };
+                body = body
+                    .child(
+                        check(
+                            "migrate-data",
+                            "复制会话、配置、系统凭据文件、已知主机、RDP 文件和失败传输记录",
+                            dialog.migrate,
+                        )
+                        .on_click(act(cx, |v| {
+                            if let Some(d) = v.model.data_dir_dialog.as_mut() {
+                                d.migrate = !d.migrate;
+                            }
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_color(P::muted())
+                            .child("原目录文件保留，不复制下载内容。取消勾选将使用默认配置。"),
+                    );
+            }
+            (552., "更改", body)
+        } else if a.editor.is_some() {
+            (508., "保存", self.connection_form(true, cx))
+        } else if let Some((session, text, remember, _)) = &a.password {
+            let body = col()
+                .gap(px(10.))
+                .child(heading(session.addr()))
+                .when(session.is_legacy_encrypted_password(), |d| {
+                    d.child(
+                        div()
+                            .text_color(P::warning())
+                            .child("旧版密码无法直接使用，请重新输入。"),
+                    )
+                })
+                .child(self.fields.input(Field::Prompt, text, "请输入密码", cx))
+                .child(
+                    check(
+                        "save-secret",
+                        "保存到此会话（系统安全存储：Windows DPAPI / macOS 钥匙串）",
+                        *remember,
+                    )
+                    .on_click(act(cx, |v| {
+                        let p = v.model.password.as_mut().unwrap();
+                        p.2 = !p.2;
+                    })),
+                );
+            (490., "连接", body)
+        } else if a.quick_dialog_open() {
+            (476., "连接", self.connection_form(false, cx))
+        } else if let Some(f) = &a.folder {
+            (
+                356.,
+                "保存",
+                div().child(self.fields.input(Field::Folder, &f.name, "文件夹名称", cx)),
+            )
+        } else if let Some((template, value)) = &a.quick_input {
+            (
+                492.,
+                "发送",
+                col()
+                    .gap(px(10.))
+                    .child(muted("命令预览"))
+                    .child(
+                        div()
+                            .p(px(9.))
+                            .bg(P::panel())
+                            .font_family("Consolas")
+                            .child(template.clone()),
+                    )
+                    .child(self.fields.input(
+                        Field::Parameter,
+                        value,
+                        "输入参数，替换全部 {input}",
+                        cx,
+                    ))
+                    .child(div().text_color(P::muted()).child(
+                        "仅发送到当前终端，不写入本地命令历史。参数按原文替换，远端可能记录命令。",
+                    )),
+            )
+        } else if let Some((g, _, cmd)) = &a.command_editor {
+            let body = col()
+                .gap(px(10.))
+                .child(form_row(
+                    "分组",
+                    label(a.config.quick_commands[*g].name.clone()),
+                ))
+                .child(form_row(
+                    "名称",
+                    self.fields
+                        .input(Field::QuickName, &cmd.name, "快捷命令名称", cx),
+                ))
+                .child(form_row(
+                    "命令",
+                    self.fields
+                        .input(Field::QuickText, &cmd.command, "输入命令", cx),
+                ))
+                .child(muted("可用 {input} 作为运行时参数，输入值不会保存"));
+            (468., "保存", body)
+        } else if a.settings {
+            (596., "完成", self.settings(cx))
+        } else if a.system_info {
+            (552., "关闭", self.system_info())
+        } else {
+            (448., "关闭", help())
+        };
+        // A host-key request can arrive or expire while another dialog is painted.
+        // Bind acceptance to the exact request the user saw, including queued prompts.
+        let host_tab = self.model.pending_host_keys.front().map(|p| p.tab_id);
+        let conflict_tab = self
+            .model
+            .tabs
+            .iter()
+            .find(|t| t.conflict.is_some())
+            .map(|t| t.id);
         let max = (w.viewport_size().height - px(136.)).max(px(240.));
         let card = col()
             .w(px(width))
@@ -497,13 +626,39 @@ impl AppView {
                     .flex_none()
                     .when(!matches!(submit, "完成" | "关闭"), |d| {
                         d.child(
-                            button("cancel", "取消")
-                                .w(px(72.))
-                                .on_click(act(cx, |v| v.cancel())),
+                            button(
+                                "cancel",
+                                if submit == "接受" {
+                                    "拒绝"
+                                } else {
+                                    "取消"
+                                },
+                            )
+                            .w(px(72.))
+                            .on_click(act(cx, |v| v.cancel())),
                         )
+                    })
+                    .when(submit == "允许保存并连接", |d| {
+                        d.child(button("once", "仅本次连接").on_click(act(cx, |v| {
+                            if v.model.dialog_name() == Some("远程桌面连接授权") {
+                                v.model.approve_rdp(false);
+                            }
+                        })))
                     })
                     .child(
                         primary("ok", submit).on_click(cx.listener(move |v, _, w, cx| {
+                            if v.model.dialog_name() != Some(title)
+                                || v.model.pending_host_keys.front().map(|p| p.tab_id) != host_tab
+                                || (submit == "覆盖"
+                                    && v.model
+                                        .tabs
+                                        .iter()
+                                        .find(|t| t.conflict.is_some())
+                                        .map(|t| t.id)
+                                        != conflict_tab)
+                            {
+                                return;
+                            }
                             if submit == "关闭" {
                                 v.cancel();
                             } else {
@@ -648,40 +803,96 @@ impl AppView {
                     })),
                 ),
         );
-        body.child(
-            row()
-                .border_t_1()
-                .border_color(P::border())
-                .pt(px(9.))
-                .gap(px(8.))
-                .child(heading("数据目录").flex_none())
-                .child(muted(path.clone()).flex_1())
-                .child(
-                    button("change-data", "更改…")
-                        .px(px(8.))
-                        .on_click(cx.listener(|v, _, w, cx| v.browse_data_dir(w, cx))),
+        body.child(div().h(px(1.)).bg(P::border()))
+            .child(form_row(
+                "SSH 主机密钥",
+                row()
+                    .gap(px(10.))
+                    .child(
+                        button(
+                            "host-policy",
+                            format!("{}    ▾", policy_label(&HOST_POLICIES, &c.host_key_policy)),
+                        )
+                        .on_click(act(cx, |v| v.picker = Some(Picker::HostPolicy))),
+                    )
+                    .child(
+                        button("known-hosts", "管理已知主机")
+                            .on_click(act(cx, |v| v.model.show_known_hosts())),
+                    ),
+            ))
+            .child(muted(
+                "首次连接请核对指纹。自动接受新主机会跳过核对，密钥变化仍会拒绝。",
+            ))
+            .child(form_row(
+                "同名文件处理",
+                button(
+                    "transfer-policy",
+                    format!(
+                        "{}    ▾",
+                        policy_label(&TRANSFER_POLICIES, &c.transfer_conflict_policy)
+                    ),
                 )
-                .when(a.paths.root != a.paths.anchor_dir, |d| {
-                    d.child(
-                        button("restore-data", "恢复默认")
+                .on_click(act(cx, |v| v.picker = Some(Picker::TransferPolicy))),
+            ))
+            .child(muted(
+                "上传和下载默认保留同名文件。覆盖会替换目标内容，无法撤销。",
+            ))
+            .child(
+                row()
+                    .gap(px(16.))
+                    .child(
+                        check("history", "保存命令历史", c.save_command_history)
+                            .on_click(act(cx, |v| v.model.toggle_history())),
+                    )
+                    .child(
+                        button("clear-history", "清空命令历史")
+                            .on_click(act(cx, |v| v.model.clear_history())),
+                    ),
+            )
+            .child(
+                row()
+                    .border_t_1()
+                    .border_color(P::border())
+                    .pt(px(9.))
+                    .gap(px(8.))
+                    .child(heading("数据目录").flex_none())
+                    .child(muted(path.clone()).flex_1())
+                    .child(
+                        button("change-data", "更改…")
                             .px(px(8.))
-                            .on_click(act(cx, |v| {
+                            .on_click(cx.listener(|v, _, w, cx| v.browse_data_dir(w, cx))),
+                    )
+                    .when(a.paths.root != a.paths.anchor_dir, |d| {
+                        d.child(button("restore-data", "恢复默认").px(px(8.)).on_click(act(
+                            cx,
+                            |v| {
                                 let anchor = v.model.paths.anchor_dir.clone();
                                 v.model.request_data_dir(&anchor);
-                            })),
-                    )
-                })
-                .child(
-                    button("copy-data", "复制")
-                        .px(px(8.))
-                        .on_click(copy(cx, path)),
-                ),
-        )
-        .child(muted(concat!("RuShell 版本 ", env!("CARGO_PKG_VERSION"))))
+                            },
+                        )))
+                    })
+                    .child(
+                        button("copy-data", "复制")
+                            .px(px(8.))
+                            .on_click(copy(cx, path)),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(12.))
+                    .child(muted(concat!("RuShell 版本 ", env!("CARGO_PKG_VERSION"))).flex_1())
+                    .child(muted(format!("失败传输 {} 条", a.failed_transfers.len())))
+                    .child(
+                        button("open-inventory", "数据与安全…")
+                            .on_click(act(cx, |v| v.model.show_inventory())),
+                    ),
+            )
     }
     fn picker_list(&self, picker: Picker, cx: &mut Context<Self>) -> Div {
         let a = &self.model;
         let names = match picker {
+            Picker::HostPolicy => HOST_POLICIES.map(|p| p.1.to_owned()).to_vec(),
+            Picker::TransferPolicy => TRANSFER_POLICIES.map(|p| p.1.to_owned()).to_vec(),
             Picker::Theme => a.themes.iter().map(|t| t.name.clone()).collect(),
             Picker::Font => a.fonts.clone(),
             Picker::Background => (1..=5).map(|i| format!("bg{i}.jpg")).collect(),
@@ -710,6 +921,10 @@ impl AppView {
             .occlude();
         for (i, name) in names.into_iter().enumerate() {
             let selected = match picker {
+                Picker::HostPolicy => a.config.host_key_policy == HOST_POLICIES[i].0,
+                Picker::TransferPolicy => {
+                    a.config.transfer_conflict_policy == TRANSFER_POLICIES[i].0
+                }
                 Picker::Theme => a.theme_index == i,
                 Picker::Font => a.config.en_font_name == name,
                 Picker::Background => a.config.bg_img == name,
@@ -735,6 +950,12 @@ impl AppView {
                     .on_click(act(cx, move |v| {
                         let a = &mut v.model;
                         match picker {
+                            Picker::HostPolicy => {
+                                a.config.host_key_policy = HOST_POLICIES[i].0.into()
+                            }
+                            Picker::TransferPolicy => {
+                                a.config.transfer_conflict_policy = TRANSFER_POLICIES[i].0.into()
+                            }
                             Picker::Theme => {
                                 a.theme_index = i;
                                 a.config.theme = name.clone();
@@ -747,7 +968,9 @@ impl AppView {
                                 }
                             }
                         }
-                        if picker != Picker::Encoding {
+                        if matches!(picker, Picker::HostPolicy | Picker::TransferPolicy) {
+                            a.save();
+                        } else if picker != Picker::Encoding {
                             a.changed();
                         }
                         v.picker = None;

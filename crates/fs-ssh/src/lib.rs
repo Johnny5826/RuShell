@@ -5,10 +5,15 @@ mod channels;
 mod connection;
 mod host_key;
 mod sftp;
+mod shell_buffer;
 
 use std::{fmt, path::PathBuf, time::Duration};
 
 pub use connection::{connect, ConnectionHandle};
+pub use host_key::{list_known_hosts, remove_known_host, KnownHostEntry};
+
+/// Maximum PTY output queued for delivery per connection.
+pub const SHELL_BUFFER_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 pub const PROBE_COMMAND: &str = "echo @@CPU; head -n 1 /proc/stat; echo @@MEM; cat /proc/meminfo; echo @@NET; cat /proc/net/dev; echo @@DISK; df -Pk; echo @@UPTIME; cat /proc/uptime; echo @@LOAD; cat /proc/loadavg; echo @@HOST; hostname; uname -sr; echo @@END";
 
@@ -39,7 +44,7 @@ impl SshParams {
             term: "xterm-256color".into(),
             connect_timeout: Duration::from_secs(15),
             keepalive_secs: 30,
-            host_key_policy: HostKeyPolicy::AcceptNew,
+            host_key_policy: HostKeyPolicy::Ask,
             known_hosts_path: None,
         }
     }
@@ -65,6 +70,8 @@ impl fmt::Debug for SshAuth {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostKeyPolicy {
+    /// Ask the caller before trusting an unknown key, even without a hosts file.
+    Ask,
     /// Persist the first key when a file was specified. Without a file, no key is pinned.
     AcceptNew,
     /// Require a matching key in the specified file.
@@ -109,6 +116,11 @@ pub enum SftpResponse {
 
 #[derive(Debug)]
 pub enum BackendCommand {
+    /// Reply once to HostKeyUnknown. Only an accepted key can be remembered.
+    HostKeyDecision {
+        accept: bool,
+        remember: bool,
+    },
     OpenShell {
         cols: u16,
         rows: u16,
@@ -162,6 +174,12 @@ pub enum BackendCommand {
 
 #[derive(Debug)]
 pub enum BackendEvent {
+    HostKeyUnknown {
+        host: String,
+        port: u16,
+        key_type: String,
+        fingerprint: String,
+    },
     Connected {
         server_ident: String,
         fingerprint: String,
@@ -206,7 +224,7 @@ mod tests {
         );
         assert_eq!(params.term, "xterm-256color");
         assert_eq!(params.connect_timeout, Duration::from_secs(15));
-        assert_eq!(params.host_key_policy, HostKeyPolicy::AcceptNew);
+        assert_eq!(params.host_key_policy, HostKeyPolicy::Ask);
         assert!(params.known_hosts_path.is_none());
         assert!(!format!("{params:?}").contains("pw"));
         params.auth = SshAuth::PrivateKey {

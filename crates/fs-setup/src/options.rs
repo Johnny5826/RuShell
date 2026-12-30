@@ -4,9 +4,14 @@ use std::{env, path::Path};
 pub const PRODUCT: &str = "RuShell";
 pub const APP: &str = "RuShell.exe";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const HELP: &str = "RuShell 安装与卸载
-  RuShell-Setup-0.1.0.exe [--silent] [--dir PATH] [--no-desktop] [--no-start-menu] [--run | --no-run]
-  RuShell-Setup-0.1.0.exe --uninstall [--silent] [--dir PATH] [--purge-data]
+pub const HELP: &str = concat!(
+    "RuShell 安装与卸载
+  RuShell-Setup-",
+    env!("CARGO_PKG_VERSION"),
+    ".exe [--silent] [--dir PATH] [--no-desktop] [--no-start-menu] [--run | --no-run]
+  RuShell-Setup-",
+    env!("CARGO_PKG_VERSION"),
+    ".exe --uninstall [--silent] [--dir PATH] [--purge-data]
   uninstall.exe [--silent] [--dir PATH] [--purge-data]
   --silent          不显示向导，安装默认不启动应用
   --dir PATH        绝对路径，默认 %LOCALAPPDATA%\\Programs\\RuShell
@@ -14,7 +19,8 @@ pub const HELP: &str = "RuShell 安装与卸载
   --no-start-menu   不创建开始菜单快捷方式
   --run / --no-run  安装后启动或不启动应用
   --purge-data      卸载时删除用户数据（会话、配置、下载）
-  --help / --version";
+  --help / --version"
+);
 
 #[derive(Debug)]
 pub enum Action {
@@ -105,8 +111,13 @@ fn expand(mut input: &str) -> Result<String, String> {
 }
 
 pub fn within(path: &str, root: &str) -> bool {
-    let path = path.to_lowercase();
-    let root = root.trim_end_matches('\\').to_lowercase();
+    // A protected path might not exist yet, so canonicalize() can fail.
+    // Treat either Windows separator as a component boundary in that case.
+    let path = path.replace('/', "\\").to_lowercase();
+    let root = root
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
     path == root
         || path
             .strip_prefix(&root)
@@ -114,7 +125,13 @@ pub fn within(path: &str, root: &str) -> bool {
 }
 
 pub fn normalize(input: &str) -> Result<String, String> {
-    let expanded = expand(input)?.replace('/', "\\");
+    normalize_literal(&expand(input)?)
+}
+
+// Data paths come directly from the environment, as in fs-core. Expanding
+// percent expressions a second time could point the uninstaller elsewhere.
+pub fn normalize_literal(input: &str) -> Result<String, String> {
+    let expanded = input.replace('/', "\\");
     let path = expanded.trim_end_matches('\\');
     if path.len() < 4
         || !path.as_bytes()[0].is_ascii_alphabetic()
@@ -239,6 +256,8 @@ mod tests {
             );
         }
         assert!(!within(r"C:\MyApp2", r"C:\MyApp"));
+        assert!(within("C:/MyApp/RuShell", r"c:\myapp"));
+        assert!(within(r"C:\MyApp\RuShell", "c:/myapp/"));
         for invalid in [
             "",
             "x",

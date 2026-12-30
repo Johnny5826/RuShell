@@ -1,8 +1,9 @@
 use crate::{
     channels::{self, ShellInput},
-    host_key::Hosts,
+    host_key::{Decision, Hosts},
     sftp::{self, Operation},
-    BackendCommand as Command, BackendEvent as Event, SshAuth, SshParams,
+    shell_buffer::ShellBuffer,
+    BackendCommand as Command, BackendEvent as Event, HostKeyPolicy, SshAuth, SshParams,
 };
 use russh::{
     client,
@@ -11,21 +12,34 @@ use russh::{
 };
 use std::{
     net::{Shutdown, TcpStream},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 use tokio::{
     runtime::Runtime,
     sync::{mpsc, oneshot, watch},
     task::{self, JoinSet},
-    time::timeout,
+    time::{timeout, Instant},
 };
 
 pub(crate) type Events = mpsc::UnboundedSender<Event>;
 pub(crate) type Client = Arc<client::Handle<Handler>>;
 
+const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct HostKeyAnswer {
+    accept: bool,
+    remember: bool,
+}
+
+struct HostKeyRequest {
+    key_type: String,
+    fingerprint: String,
+    resume: oneshot::Sender<bool>,
+}
+
 enum TaskKind {
-    Shell(Result<Option<String>, String>),
+    Shell(Option<String>),
     Other,
 }
 
@@ -38,6 +52,10 @@ pub struct ConnectionHandle {
     commands: mpsc::UnboundedSender<Command>,
     events: mpsc::UnboundedReceiver<Event>,
     stop: watch::Sender<bool>,
+    prompted: bool,
+    decision: Mutex<Option<oneshot::Sender<HostKeyAnswer>>>,
+    shell_open: bool,
+    output: Arc<ShellBuffer>,
 }
 
 impl ConnectionHandle {
@@ -48,12 +66,40 @@ impl ConnectionHandle {
         }
         match cmd {
             Command::Disconnect => self.stop.send(true).is_ok(),
+            Command::HostKeyDecision { accept, remember } => {
+                // Never queue an unsolicited decision for a future prompt.
+                if self.prompted {
+                    let mut slot = self.decision.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(answer) = slot.take() {
+                        return answer.send(HostKeyAnswer { accept, remember }).is_ok();
+                    }
+                }
+                !self.commands.is_closed()
+            }
             _ => self.commands.send(cmd).is_ok(),
         }
     }
 
     pub fn try_recv(&mut self) -> Option<Event> {
-        self.events.try_recv().ok()
+        if let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::HostKeyUnknown { .. } => self.prompted = true,
+                Event::ShellOpened => self.shell_open = true,
+                Event::ShellClosed { .. } => self.shell_open = false,
+                _ => {}
+            }
+            return Some(event);
+        }
+        // Even if ShellOpened races this poll, data cannot precede it.
+        if self.shell_open {
+            return self.output.pop().map(Event::ShellData);
+        }
+        None
+    }
+
+    /// Number of PTY bytes currently buffered for delivery by try_recv().
+    pub fn pending_shell_bytes(&self) -> usize {
+        self.output.len()
     }
 
     /// Events already queued (including Disconnected) can still be drained.
@@ -64,15 +110,34 @@ impl ConnectionHandle {
 
 /// Start a connection on the shared runtime. Dropping the handle cancels the connection.
 pub fn connect(params: SshParams) -> ConnectionHandle {
+    connect_with_confirmation_timeout(params, CONFIRMATION_TIMEOUT)
+}
+
+fn connect_with_confirmation_timeout(
+    params: SshParams,
+    confirmation_timeout: Duration,
+) -> ConnectionHandle {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     let (commands, incoming) = mpsc::unbounded_channel();
     let (out, events) = mpsc::unbounded_channel();
     let (stop, cancelled) = watch::channel(false);
+    let (decision, answer) = oneshot::channel();
+    let output = Arc::new(ShellBuffer::default());
     match RUNTIME.get_or_init(|| Runtime::new().map_err(|e| format!("初始化 SSH 运行时失败: {e}")))
     {
         Ok(runtime) => {
+            let output = output.clone();
             runtime.spawn(async move {
-                let result = run(params, incoming, cancelled, &out).await;
+                let result = run(
+                    params,
+                    incoming,
+                    cancelled,
+                    &out,
+                    output,
+                    answer,
+                    confirmation_timeout,
+                )
+                .await;
                 finish(&out, result);
             });
         }
@@ -82,6 +147,10 @@ pub fn connect(params: SshParams) -> ConnectionHandle {
         commands,
         events,
         stop,
+        prompted: false,
+        decision: Mutex::new(Some(decision)),
+        shell_open: false,
+        output,
     }
 }
 
@@ -106,6 +175,7 @@ pub(crate) enum HandshakeError {
 
 pub(crate) struct Handler {
     hosts: Hosts,
+    request: Option<oneshot::Sender<HostKeyRequest>>,
     fingerprint: String,
     ready: Option<oneshot::Sender<(String, String)>>,
     // The sender drops on all exits of russh's session task, including transport errors.
@@ -121,11 +191,26 @@ impl client::Handler for Handler {
     ) -> Result<bool, Self::Error> {
         let key = presented.public_key();
         self.fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let hosts = self.hosts.clone();
-        task::spawn_blocking(move || hosts.check(&key))
-            .await
-            .map_err(|_| HandshakeError::HostKey("主机密钥校验任务失败".into()))?
-            .map_err(HandshakeError::HostKey)?;
+        if self.check_key(key.clone()).await? == Decision::Ask {
+            let (resume, response) = oneshot::channel();
+            let cancelled = || HandshakeError::HostKey("主机密钥确认已取消".into());
+            self.request
+                .take()
+                .ok_or_else(cancelled)?
+                .send(HostKeyRequest {
+                    key_type: key.algorithm().to_string(),
+                    fingerprint: self.fingerprint.clone(),
+                    resume,
+                })
+                .map_err(|_| cancelled())?;
+            let remember = response.await.map_err(|_| cancelled())?;
+            // Another connection may have pinned a different key during the
+            // prompt. Recheck under the same lock even for a one-time trust.
+            if remember {
+                self.hosts.policy = HostKeyPolicy::AcceptNew;
+            }
+            self.check_key(key).await?;
+        }
         Ok(true)
     }
 
@@ -142,6 +227,16 @@ impl client::Handler for Handler {
             let _ = ready.send((ident, std::mem::take(&mut self.fingerprint)));
         }
         Ok(())
+    }
+}
+
+impl Handler {
+    async fn check_key(&self, key: keys::PublicKey) -> Result<Decision, HandshakeError> {
+        let hosts = self.hosts.clone();
+        task::spawn_blocking(move || hosts.check(&key))
+            .await
+            .map_err(|_| HandshakeError::HostKey("主机密钥校验任务失败".into()))?
+            .map_err(HandshakeError::HostKey)
     }
 }
 
@@ -163,7 +258,10 @@ struct Session {
     _socket: SocketGuard,
 }
 
-async fn login(params: SshParams) -> Result<Session, String> {
+async fn login(
+    params: SshParams,
+    request: oneshot::Sender<HostKeyRequest>,
+) -> Result<Session, String> {
     let mut config = client::Config::default();
     config.keepalive_interval =
         (params.keepalive_secs != 0).then(|| Duration::from_secs(params.keepalive_secs.into()));
@@ -175,11 +273,17 @@ async fn login(params: SshParams) -> Result<Session, String> {
             path: params.known_hosts_path,
             policy: params.host_key_policy,
         },
+        request: Some(request),
         fingerprint: String::new(),
         ready: Some(ready),
         _lifetime: lifetime,
     };
-    let tcp = tokio::net::TcpStream::connect((params.host.as_str(), params.port))
+    let host = params
+        .host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&params.host);
+    let tcp = tokio::net::TcpStream::connect((host, params.port))
         .await
         .map_err(|e| format!("TCP 连接失败: {e}"))?;
     let _ = tcp.set_nodelay(true);
@@ -234,11 +338,58 @@ async fn login(params: SshParams) -> Result<Session, String> {
     })
 }
 
+async fn login_with_confirmation(
+    params: SshParams,
+    events: &Events,
+    answer: oneshot::Receiver<HostKeyAnswer>,
+    confirmation_timeout: Duration,
+) -> Result<Session, String> {
+    let budget = params.connect_timeout;
+    let host = params.host.clone();
+    let port = params.port;
+    let (request, prompt) = oneshot::channel();
+    let started = Instant::now();
+    let login = login(params, request);
+    tokio::pin!(login);
+    let prompt = tokio::select! {
+        result = timeout(budget, &mut login) => return result.map_err(|_| "SSH 连接超时")?,
+        Ok(prompt) = prompt => prompt,
+    };
+    // Pause the network/authentication budget only while awaiting the user.
+    // Dropping prompt.resume on any failure also wakes the russh session task.
+    let remaining = budget.saturating_sub(started.elapsed());
+    events
+        .send(Event::HostKeyUnknown {
+            host,
+            port,
+            key_type: prompt.key_type,
+            fingerprint: prompt.fingerprint,
+        })
+        .map_err(|_| "主机密钥确认已取消")?;
+    let answer = timeout(confirmation_timeout, answer)
+        .await
+        .map_err(|_| "主机密钥确认超时")?
+        .map_err(|_| "主机密钥确认已取消")?;
+    if !answer.accept {
+        return Err("已拒绝主机密钥".into());
+    }
+    prompt
+        .resume
+        .send(answer.remember)
+        .map_err(|_| "主机密钥确认已取消")?;
+    timeout(remaining, login)
+        .await
+        .map_err(|_| "SSH 连接超时")?
+}
+
 async fn run(
     params: SshParams,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut stop: watch::Receiver<bool>,
     events: &Events,
+    output: Arc<ShellBuffer>,
+    answer: oneshot::Receiver<HostKeyAnswer>,
+    confirmation_timeout: Duration,
 ) -> Result<String, String> {
     let Session {
         client,
@@ -249,7 +400,7 @@ async fn run(
     } = tokio::select! {
         biased;
         _ = stop.changed() => return Ok("已取消连接".into()),
-        result = timeout(params.connect_timeout, login(params)) => result.map_err(|_| "SSH 连接超时")??,
+        result = login_with_confirmation(params, events, answer, confirmation_timeout) => result?,
     };
     let _ = events.send(Event::Connected {
         server_ident,
@@ -264,13 +415,9 @@ async fn run(
             _ = &mut closed => break true,
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                 match done {
-                    Ok(TaskKind::Shell(result)) => {
+                    Ok(TaskKind::Shell(reason)) => {
                         // A caller can reopen immediately upon receiving ShellClosed.
                         shell = None;
-                        let reason = result.unwrap_or_else(|message| {
-                            let _ = events.send(Event::Error { message: message.clone(), fatal: false });
-                            Some(message)
-                        });
                         let _ = events.send(Event::ShellClosed { reason });
                     }
                     Ok(TaskKind::Other) => {}
@@ -286,7 +433,7 @@ async fn run(
             }
             command = commands.recv() => {
                 let Some(command) = command else { break false };
-                dispatch(command, &client, events, &mut tasks, &mut shell);
+                dispatch(command, &client, events, &output, &mut tasks, &mut shell);
             }
         }
     };
@@ -318,6 +465,7 @@ fn dispatch(
     command: Command,
     client: &Client,
     events: &Events,
+    output: &Arc<ShellBuffer>,
     tasks: &mut JoinSet<TaskKind>,
     shell: &mut Option<ActiveShell>,
 ) {
@@ -327,8 +475,21 @@ fn dispatch(
                 let (send, recv) = mpsc::unbounded_channel();
                 let client = client.clone();
                 let events = events.clone();
+                let output = output.clone();
                 let task = tasks.spawn(async move {
-                    TaskKind::Shell(channels::shell(client, events, recv, cols, rows, term).await)
+                    let reason = channels::shell(client, &events, &output, recv, cols, rows, term)
+                        .await
+                        .unwrap_or_else(|message| {
+                            let _ = events.send(Event::Error {
+                                message: message.clone(),
+                                fatal: false,
+                            });
+                            Some(message)
+                        });
+                    // Keep the shell slot until its last bytes were delivered.
+                    // JoinSet::shutdown cancels this wait on disconnect.
+                    output.wait_empty().await;
+                    TaskKind::Shell(reason)
                 });
                 *shell = Some(ActiveShell {
                     id: task.id(),
@@ -363,7 +524,7 @@ fn dispatch(
             });
             return;
         }
-        Command::Disconnect => return, // Routed through the cancellation channel in send().
+        Command::Disconnect | Command::HostKeyDecision { .. } => return, // Routed in send().
         Command::SftpHome { req_id } => (req_id, Operation::Home),
         Command::SftpList { req_id, path } => (req_id, Operation::List(path)),
         Command::SftpMkdir { req_id, path } => (req_id, Operation::Mkdir(path)),
@@ -387,4 +548,55 @@ fn dispatch(
         sftp::run(client, events, req_id, op).await;
         TaskKind::Other
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::{keys::Algorithm, server};
+    use tokio::net::TcpListener;
+
+    struct Peer;
+    impl server::Handler for Peer {
+        type Error = russh::Error;
+    }
+
+    #[tokio::test]
+    async fn confirmation_timeout_fails_once_and_releases_the_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = server::Config::default();
+        config
+            .keys
+            .push(keys::PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            if let Ok(session) = server::run_stream(Arc::new(config), tcp, Peer).await {
+                let _ = session.await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let mut params = SshParams::new("127.0.0.1", port, "test", "");
+        params.known_hosts_path = Some(path.clone());
+        let mut conn = connect_with_confirmation_timeout(params, Duration::from_millis(100));
+        timeout(Duration::from_secs(5), async {
+            while !conn.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            peer.await.unwrap();
+        })
+        .await
+        .expect("confirmation did not terminate");
+        assert!(matches!(
+            conn.try_recv(),
+            Some(Event::HostKeyUnknown { .. })
+        ));
+        assert!(
+            matches!(conn.try_recv(), Some(Event::Error { fatal: true, message }) if message.contains("主机密钥确认超时"))
+        );
+        assert!(matches!(conn.try_recv(), Some(Event::Disconnected { .. })));
+        assert!(conn.try_recv().is_none());
+        assert!(!path.exists());
+    }
 }

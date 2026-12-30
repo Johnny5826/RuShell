@@ -59,7 +59,7 @@ fn validate(current: &Path, target: &Path) -> Result<PathBuf, String> {
     if system_directory(&real) {
         return Err("不能选择系统目录".into());
     }
-    if ["conn", "rdp", "downloads"]
+    if ["conn", "rdp", "downloads", "secrets"]
         .iter()
         .any(|dir| current.starts_with(real.join(dir)))
     {
@@ -106,6 +106,12 @@ fn has_data(root: &Path) -> io::Result<bool> {
         return Err(io::Error::other("目标配置文件不可写"));
     }
     let mut existing = config.is_some();
+    let secrets = root.join("secrets");
+    if entry(&secrets)?.is_some() {
+        existing |= fs::read_dir(&secrets)?.next().transpose()?.is_some();
+    }
+    entry(&root.join(fs_core::DATA_MARKER))?;
+    entry(&root.join("transfers.json"))?;
     let conn = root.join("conn");
     if entry(&conn)?.is_some() {
         let mut stack = vec![conn];
@@ -198,6 +204,11 @@ impl RuShellApp {
         if entry(&old.known_hosts_path)?.is_some() {
             copy_file(&old.known_hosts_path, &target.join("known_hosts"))?;
         }
+        copy_tree(&old.root.join("secrets"), &target.join("secrets"), false)?;
+        let transfers = old.root.join("transfers.json");
+        if entry(&transfers)?.is_some() {
+            copy_file(&transfers, &target.join("transfers.json"))?;
+        }
         copy_tree(&old.root.join("rdp"), &target.join("rdp"), true)?;
         copy_tree(&old.conn_dir, &target.join("conn"), false)
     }
@@ -252,7 +263,15 @@ impl RuShellApp {
             }
         };
         let fallback = Self::prepare_download(&mut paths, &mut config)?;
-        let store = SessionStore::load(&paths.conn_dir)?;
+        paths.ensure_dirs()?;
+        let mut store = SessionStore::load(&paths.conn_dir)?;
+        #[cfg(not(test))]
+        let new_secrets = crate::credentials::open_secrets(&paths.root);
+        #[cfg(not(test))]
+        let secrets = new_secrets.as_ref();
+        #[cfg(test)]
+        let secrets = self.secrets.as_ref();
+        let migration = crate::credentials::migrate_legacy_credentials(&mut store, secrets);
         if new_config {
             save_new_config(&paths.config_path, &config)?;
         }
@@ -261,9 +280,14 @@ impl RuShellApp {
         write_data_location(&paths.anchor_dir, Some(&target))?;
         self.paths = paths;
         self.store = store;
+        #[cfg(not(test))]
+        {
+            self.secrets = new_secrets;
+        }
         self.config = config;
         self.background = Default::default();
         self.apply_settings();
+        self.reload_failures();
         self.search.clear();
         self.selected.clear();
         self.drafts = vec![Form::default()];
@@ -283,6 +307,9 @@ impl RuShellApp {
         let mut message = format!("数据目录已更改为 {}，{detail}", target.display());
         if fallback {
             message.push_str("。原下载目录不可用，已使用新目录下的 downloads");
+        }
+        if let Some(first) = migration.first() {
+            message.push_str(&format!("。{} 条凭据警告 · {first}", migration.len()));
         }
         if !self.store.warnings.is_empty() {
             message.push_str(&format!(

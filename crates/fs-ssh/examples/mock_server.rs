@@ -74,9 +74,9 @@ async fn serve(port: u16, root: Option<PathBuf>, selftest: bool) -> Result<()> {
         sample: Arc::default(),
     };
     let mut config = server::Config::default();
-    config
-        .keys
-        .push(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?);
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+    config.keys.push(key);
     config.methods = MethodSet::from(&[MethodKind::Password][..]);
     config.auth_rejection_time_initial = Some(Duration::ZERO);
     config.nodelay = true;
@@ -93,7 +93,7 @@ async fn serve(port: u16, root: Option<PathBuf>, selftest: bool) -> Result<()> {
                 result?;
                 Err("server stopped during selftest".into())
             }
-            result = selftest::check(addr.port()) => result,
+            result = selftest::check(addr.port(), &fingerprint) => result,
         }
     } else {
         Ok(running.await?)

@@ -325,3 +325,19 @@ Windows x64，Rust 1.101.0 GNU。使用 `crates/fs-setup/target` 内的构建目
 本轮前后逐项比对了 `dist` 下 246 个文件和工作区 `Cargo.lock` 的大小、修改时间及 SHA256，全部一致。
 
 自动审批拒绝了递归删除整个临时验证目录的命令。随后逐项校验并删除 3 个私有注册表文件、4 个模拟配置和 1 个快捷方式目标占位文件。验证程序源码、编译缓存和核对日志留在忽略的 `target/verify/rushell-rename/` 下，未进入分发目录。
+
+## 2026-12-30 · 0.2.0 卸载数据删除防护
+
+- `src/engine.rs` 在显式清理时按非空 RUSHELL_DATA_DIR、默认 APPDATA 下 rushell 的顺序选择目标。按字面值规范化，要求现存本地绝对路径且为普通目录，拒绝盘根、别名、链接及各级重解析点。保留系统目录、程序目录、Java 客户端和工程目录防护。额外检查安装目录及其上下级、运行文件所在目录及其上级、用户和应用数据根目录以及桌面、文档、下载等个人目录。通过 dirs 6 识别重定向的已知文件夹。
+- 仅规范化后匹配默认目录时兼容无标记旧数据。其他目录必须有普通、非空、非重解析点的 `.rushell-data` 文件。空目录、仅有 config.json 或 conn 的目录也会拒绝。校验错误与实际删除失败只进入报告警告，继续程序卸载。`src/gui.rs` 按实际状态显示清理结果。
+- `src/options.rs` 分离字面路径与环境变量展开。测试发现不存在的受保护路径含混合斜杠时，父目录比较可能漏判，已统一分隔符并补回归。帮助中的安装包名跟随包版本。
+- 核查 `integration.rs`、`cleanup.ps1` 和 `shortcuts.ps1`。命令内容固定，用户目录通过 FSR_DIR 传递，使用路径和文件 API，未发现将路径拼入命令文本的情况。原有传参测试通过。
+- 安装器 25 项测试通过。新增用例覆盖系统和个人目录、安装及运行目录、标记类型与缺失、旧版默认目录、符号链接及上级重解析点。仅在临时树内执行删除，未运行真实安装或卸载，未清理本机用户数据。
+
+在 Windows x64 GNU、Rust 1.101.0 下使用隔离的临时目录、Cargo 缓存和构建目录。保留指定环境变量，使用 `--target-dir crates/fs-setup/target/security` 限定实际输出。工作区锁文件由 Cargo 自动解析更新。
+
+- `cargo test -p fs-security -p fs-setup -p fs-term --locked` 通过，共 61 项，0 失败。
+- `cargo build -p fs-security -p fs-setup -p fs-term --locked` 通过。
+- `cargo clippy -p fs-security -p fs-setup -p fs-term --all-targets --locked -- -D warnings` 通过。
+- `cargo fmt -p fs-security -p fs-setup -p fs-term -- --check` 通过，`cargo fmt --all -- --check` 通过。
+- `cargo check --workspace --locked` 通过。Cargo 对 fs-term 和 fs-core 原有的未使用依赖 thiserror 给出提示。

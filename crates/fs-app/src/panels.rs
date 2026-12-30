@@ -29,7 +29,7 @@ fn file_binding(
 ) -> Subscription {
     cx.subscribe(files, move |view, _, e: &FileAction, cx| {
         if let Some(t) = view.model.tabs.iter_mut().find(|t| t.id == id) {
-            t.file_action(e.clone());
+            t.file_action_with_policy(e.clone(), &view.model.config.transfer_conflict_policy);
             cx.notify();
         }
     })

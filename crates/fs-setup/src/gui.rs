@@ -641,8 +641,10 @@ impl WizardApp {
             .child(self.directory(cx))
             .child(separator());
         let body = if self.options.uninstall {
-            body.child(if self.options.purge_data {
+            body.child(if report.data_removed {
                 "用户数据已清理。"
+            } else if self.options.purge_data {
+                "用户数据未清理完成，请查看下方提示。"
             } else {
                 "已保留会话、配置和下载。"
             })

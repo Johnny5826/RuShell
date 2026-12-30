@@ -43,8 +43,19 @@ async fn prompt(conn: &mut ConnectionHandle) -> Result<String> {
     Ok(String::from_utf8(output)?)
 }
 
-pub async fn check(port: u16) -> Result<()> {
+pub async fn check(port: u16, expected: &str) -> Result<()> {
     let mut conn = connect(SshParams::new("127.0.0.1", port, "demo", "demo"));
+    if !matches!(next(&mut conn).await?, Event::HostKeyUnknown { fingerprint, .. } if fingerprint == expected)
+    {
+        return Err("unexpected mock host key".into());
+    }
+    send(
+        &conn,
+        Cmd::HostKeyDecision {
+            accept: true,
+            remember: false,
+        },
+    )?;
     if !matches!(next(&mut conn).await?, Event::Connected { .. }) {
         return Err("expected Connected".into());
     }

@@ -34,3 +34,11 @@
 - `src/lib.rs` 导出 `read_data_location` 与 `write_data_location`。指针只接受 UTF-8 绝对路径，恢复默认删除指针，重复删除安全。`src/config.rs` 复用同目录临时文件写入、同步和重命名逻辑，替换失败保留原文件。新增 `try_load_config` 供切换时检查目标配置，避免将不可读文件当成空配置。
 - `cargo test -p fs-core --locked` 及最终工作区测试中的 fs-core 均为 15 项通过，0 失败。新增 3 项覆盖解析顺序、无效指针、原子替换失败、重复删除和目标下载路径。测试使用临时锚点，不改进程的环境变量或真实指针。
 - `cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets --locked -- -D warnings` 通过。Cargo 仍提示已有的未使用依赖 `thiserror`。
+
+## 0.2.0
+
+- 新增命令历史开关、主机密钥和同名传输策略。未知值回退到询问主机密钥、自动重命名。新建或缺字段的会话默认关闭驱动器重定向，保留已有显式配置。
+- ensure_dirs 创建 secrets 和 .rushell-data，重复执行不覆盖标记。新增兼容、持久化与幂等测试。
+- cargo test -p fs-core --offline 通过 16 项，doc-tests 通过。
+- 凭据子目录异常时仍可创建会话目录和标记，由系统存储向 UI 返回不可用错误，避免阻塞启动。新增目录冲突回归。
+- 0.2.0 最终验证通过 17 项 fs-core 单元测试、全工作区格式检查、Clippy 和构建。Cargo 仍有原有 thiserror 未使用的清单提示。

@@ -3,8 +3,9 @@
 #[derive(Default)]
 pub(super) struct Margin {
     control: Control,
-    pending: Vec<u8>,
-    streaming_control: bool,
+    pending: String,
+    overflow: bool,
+    title: Option<String>,
 }
 
 impl Margin {
@@ -12,7 +13,7 @@ impl Margin {
     // glyph. Start with default attributes and restore the active ones too.
     pub(super) fn wrap_state(&self, screen: &vt100::Screen) -> Option<Vec<u8>> {
         let (row, col) = screen.cursor_position();
-        if self.streaming_control || col != screen.size().1 {
+        if col != screen.size().1 {
             return None;
         }
         let last = screen.cell(row, col - 1)?;
@@ -41,9 +42,6 @@ impl Margin {
     // vt100's resize truncates a row without clearing a wide glyph whose
     // second cell would be lost. A later overwrite would index past the end.
     pub(super) fn clip_wide(&self, parser: &mut vt100::Parser, rows: u16, cols: u16) {
-        if self.streaming_control {
-            return;
-        }
         // set_size truncates both grids. DECSET 47 switches between them
         // without clearing cells or overwriting the saved cursor as 1049 does.
         let (other, restore) = if parser.screen().alternate_screen() {
@@ -78,61 +76,195 @@ impl Margin {
         }
     }
 
-    pub(super) fn process(&mut self, parser: &mut vt100::Parser, mut bytes: &[u8]) {
+    pub(super) fn take_title(&mut self) -> Option<String> {
+        self.title.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_bytes(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(super) fn process(&mut self, parser: &mut vt100::Parser, mut text: &str) {
         let (rows, cols) = parser.screen().size();
-        while let Some((&byte, rest)) = bytes.split_first() {
-            // Keep partial sequences out of vt100 so restoring the cursor
-            // between chunks cannot splice an escape into a CSI, OSC or glyph.
-            if self.control != Control::Text || (self.pending.is_empty() && byte == 0x1b) {
-                self.control.advance(byte);
-                self.pending.push(byte);
-                // Bound buffering for long control strings such as OSC.
-                if self.control == Control::Text || self.pending.len() >= 4096 {
-                    parser.process(&self.pending);
-                    self.pending.clear();
-                    self.streaming_control = self.control != Control::Text;
-                    if !self.streaming_control {
-                        // A saved cursor (including DECSET 1049's) predates
-                        // a resize and vt100 restores it without clamping.
-                        let (row, col) = parser.screen().cursor_position();
-                        if row >= rows {
-                            parser.process(format!("\x1b[{rows}d").as_bytes());
-                        }
-                        if col > cols {
-                            parser.process(format!("\x1b[{cols}G").as_bytes());
-                        }
-                    }
+        while !text.is_empty() {
+            if self.control == Control::Text && rows > 1 && cols > 1 {
+                let end = text.find('\x1b').unwrap_or(text.len());
+                parser.process(&text.as_bytes()[..end]);
+                text = &text[end..];
+                if text.is_empty() {
+                    break;
                 }
-                bytes = rest;
-                continue;
             }
-
-            if self.pending.is_empty() && rows > 1 && cols > 1 {
-                // Forward ordinary runs without allocating or splitting glyphs.
-                let stop = bytes.iter().position(|b| *b == 0x1b).unwrap_or(bytes.len());
-                let end = complete_prefix(&bytes[..stop]);
-                parser.process(&bytes[..end]);
-                self.pending.extend_from_slice(&bytes[end..stop]);
-                bytes = &bytes[stop..];
-                continue;
-            }
-
-            bytes = rest;
-            self.pending.push(byte);
-            if self.pending.len() < utf8_width(self.pending[0])
-                && (self.pending.len() == 1 || byte & 0xc0 == 0x80)
-            {
+            // The incremental decoder always supplies complete UTF-8 scalars.
+            let ch = text.chars().next().unwrap();
+            let glyph = &text.as_bytes()[..ch.len_utf8()];
+            text = &text[ch.len_utf8()..];
+            if self.control != Control::Text || ch == '\x1b' {
+                self.advance(parser, ch);
                 continue;
             }
             let col = parser.screen().cursor_position().1;
-            if byte < 0x20 || byte == 0x7f || col < cols - 1 || (rows > 1 && cols > 1) {
-                parser.process(&self.pending);
+            if ch.is_control() || col < cols - 1 {
+                parser.process(glyph);
             } else {
-                write_at_margin(parser, &self.pending, cols, col);
+                write_at_margin(parser, glyph, cols, col);
             }
-            self.pending.clear();
         }
     }
+
+    fn begin(&mut self, control: Control) {
+        self.pending.clear();
+        self.overflow = false;
+        self.control = control;
+    }
+
+    fn push(&mut self, ch: char, limit: usize) {
+        self.overflow |= self.pending.len() + ch.len_utf8() > limit;
+        if !self.overflow {
+            self.pending.push(ch);
+        }
+    }
+
+    fn finish_osc(&mut self) {
+        // vt100 0.15 only uses OSC 0/1/2 and can log unhandled parameters.
+        // Do not pass any OSC through, in particular clipboard requests (52).
+        if let Some(s) = self
+            .pending
+            .strip_prefix("0;")
+            .or_else(|| self.pending.strip_prefix("2;"))
+        {
+            self.title = Some(s.chars().take(MAX_TITLE_CHARS).collect());
+        }
+        self.begin(Control::Text);
+    }
+
+    fn advance(&mut self, parser: &mut vt100::Parser, ch: char) {
+        use Control::*;
+        if matches!(ch, '\x18' | '\x1a') {
+            self.begin(Text);
+            return;
+        }
+        if self.control == OscEscape {
+            if ch == '\\' {
+                self.finish_osc();
+                return;
+            }
+            // ESC followed by a different command cancels the pending OSC.
+            self.begin(Escape);
+            self.pending.push('\x1b');
+        }
+        if ch == '\x1b' {
+            if self.control == Osc {
+                self.control = OscEscape;
+            } else {
+                self.begin(Escape);
+                self.pending.push(ch);
+            }
+            return;
+        }
+        match self.control {
+            Osc => {
+                if matches!(ch, '\x07' | '\u{9c}') {
+                    self.finish_osc();
+                } else if !ch.is_control() {
+                    match self.pending.as_str() {
+                        "" if !matches!(ch, '0' | '2') => self.begin(IgnoredOsc),
+                        "0" | "2" if ch != ';' => self.begin(IgnoredOsc),
+                        _ => self.push(ch, MAX_TITLE_CHARS * 4 + 2),
+                    }
+                }
+            }
+            IgnoredOsc => {
+                if matches!(ch, '\x07' | '\u{9c}') {
+                    self.begin(Text);
+                }
+            }
+            // DCS, SOS, PM and APC have no supported callbacks. Consume them
+            // without collecting their bodies or exposing them to the screen.
+            IgnoredString => {
+                if ch == '\u{9c}' {
+                    self.begin(Text);
+                }
+            }
+            Escape if ch == ']' => self.begin(Osc),
+            Escape if ch == '\\' => self.begin(Text),
+            Escape if matches!(ch, 'P' | 'X' | '^' | '_') => self.begin(IgnoredString),
+            Escape if ch == '[' => {
+                self.control = Csi;
+                self.pending.push(ch);
+            }
+            Escape | Intermediate | Csi => {
+                if ch.is_ascii_control() {
+                    parser.process(&[ch as u8]);
+                    return;
+                }
+                if !ch.is_ascii() {
+                    self.begin(Text);
+                    return;
+                }
+                self.push(ch, MAX_CONTROL_BYTES);
+                let first_final = if self.control == Csi { '@' } else { '0' };
+                if ch < first_final {
+                    if self.control == Escape {
+                        self.control = Intermediate;
+                    }
+                    return;
+                }
+                // Never stream a partial control into vt100. A resize or
+                // scrollback read may insert its own commands between chunks.
+                if !self.overflow {
+                    self.dispatch(parser, ch);
+                }
+                self.begin(Text);
+            }
+            Text | OscEscape => unreachable!(),
+        }
+    }
+
+    fn dispatch(&mut self, parser: &mut vt100::Parser, final_char: char) {
+        let (rows, cols) = parser.screen().size();
+        if self.pending == "\x1bc" {
+            self.title = Some("Terminal".to_owned());
+        }
+        // vt100 inserts all requested cells before truncating a row and
+        // loops once per inserted line. Larger counts have no visible benefit.
+        if self.control == Control::Csi && matches!(final_char, '@' | 'L' | 'T') {
+            let params = &self.pending[2..self.pending.len() - 1];
+            let count = params.split([';', ':']).next().unwrap_or_default();
+            if !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) {
+                let limit = if final_char == '@' { cols } else { rows };
+                if count.parse::<u16>().unwrap_or(u16::MAX) > limit {
+                    self.pending = format!("\x1b[{limit}{final_char}");
+                }
+            }
+        }
+        parser.process(self.pending.as_bytes());
+        // A saved cursor (including DECSET 1049's) can predate a resize.
+        let (row, col) = parser.screen().cursor_position();
+        if row >= rows {
+            parser.process(format!("\x1b[{rows}d").as_bytes());
+        }
+        if col > cols {
+            parser.process(format!("\x1b[{cols}G").as_bytes());
+        }
+    }
+}
+
+const MAX_TITLE_CHARS: usize = 1024;
+const MAX_CONTROL_BYTES: usize = 4096;
+
+#[derive(Default, PartialEq, Eq)]
+enum Control {
+    #[default]
+    Text,
+    Escape,
+    Intermediate,
+    Csi,
+    Osc,
+    IgnoredOsc,
+    OscEscape,
+    IgnoredString,
 }
 
 fn write_at_margin(parser: &mut vt100::Parser, glyph: &[u8], cols: u16, col: u16) {
@@ -152,55 +284,5 @@ fn write_at_margin(parser: &mut vt100::Parser, glyph: &[u8], cols: u16, col: u16
         parser.process("\u{fffd}".as_bytes());
     } else {
         parser.process(glyph);
-    }
-}
-
-fn utf8_width(lead: u8) -> usize {
-    match lead {
-        0xc2..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf4 => 4,
-        _ => 1,
-    }
-}
-
-fn complete_prefix(bytes: &[u8]) -> usize {
-    for (i, &byte) in bytes.iter().enumerate().rev().take(3) {
-        if byte & 0xc0 != 0x80 {
-            if bytes.len() - i < utf8_width(byte) {
-                return i;
-            }
-            break;
-        }
-    }
-    bytes.len()
-}
-
-// Track boundaries only, so that control parameters and titles are never
-// mistaken for printable text at the margin, including across feed calls.
-#[derive(Default, PartialEq, Eq)]
-enum Control {
-    #[default]
-    Text,
-    Escape,
-    Intermediate,
-    Csi,
-    Osc,
-    String,
-}
-
-impl Control {
-    fn advance(&mut self, byte: u8) {
-        use Control::*;
-        *self = match (&*self, byte) {
-            (_, 0x1b) => Escape,
-            (_, 0x18 | 0x1a) | (Osc, 7) | (String, 0x9c) => Text,
-            (Escape, b'[') => Csi,
-            (Escape, b']') => Osc,
-            (Escape, b'P' | b'X' | b'^' | b'_') => String,
-            (Escape, 0x20..=0x2f) => Intermediate,
-            (Escape | Intermediate, 0x30..=0x7e) | (Csi, 0x40..=0x7e) => Text,
-            _ => return,
-        };
     }
 }

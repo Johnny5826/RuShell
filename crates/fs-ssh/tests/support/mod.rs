@@ -1,12 +1,21 @@
 mod sftp;
 
-use fs_ssh::{BackendCommand as Cmd, BackendEvent as Event, ConnectionHandle, SshParams};
+use fs_ssh::{
+    BackendCommand as Cmd, BackendEvent as Event, ConnectionHandle, HostKeyPolicy, SshParams,
+};
 use russh::{
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
     server::{self, Auth, Session},
     Channel, ChannelId, Disconnect, Pty,
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
@@ -35,13 +44,32 @@ pub async fn start_with_upload_mode(
     user_key: Option<PublicKey>,
     upload_mode: UploadMode,
 ) -> (SshParams, String) {
+    start_peer(user_key, upload_mode, None).await
+}
+
+pub const BLOCK_BYTES: usize = 32 * 1024;
+pub const STREAM_BYTES: usize = 12 * 1024 * 1024;
+pub const STREAM_END: &[u8] = b"\0last shell bytes\r\n";
+
+pub async fn streaming_peer() -> (SshParams, String, Arc<AtomicUsize>) {
+    let written = Arc::new(AtomicUsize::new(0));
+    let (params, fp) = start_peer(None, UploadMode::default(), Some(written.clone())).await;
+    (params, fp, written)
+}
+
+async fn start_peer(
+    user_key: Option<PublicKey>,
+    upload_mode: UploadMode,
+    written: Option<Arc<AtomicUsize>>,
+) -> (SshParams, String) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let params = SshParams::new(
+    let mut params = SshParams::new(
         "127.0.0.1",
         listener.local_addr().unwrap().port(),
         "test",
         "pw",
     );
+    params.host_key_policy = HostKeyPolicy::AcceptNew;
     let key = generate();
     let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
     let mut config = server::Config::default();
@@ -57,6 +85,7 @@ pub async fn start_with_upload_mode(
             let handler = Peer {
                 user_key: user_key.clone(),
                 upload_mode,
+                written: written.clone(),
                 ..Peer::default()
             };
             tokio::spawn(async move {
@@ -136,6 +165,7 @@ struct Peer {
     upload_mode: UploadMode,
     channels: HashMap<ChannelId, Channel<server::Msg>>,
     shell: Option<ChannelId>,
+    written: Option<Arc<AtomicUsize>>,
     files: sftp::Store,
 }
 
@@ -209,6 +239,30 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         self.shell = Some(id);
         session.channel_success(id)?;
+        if let Some(written) = self.written.take() {
+            let channel = self.channels.remove(&id).unwrap();
+            tokio::spawn(async move {
+                // Channel::data_bytes waits for actual SSH window credit.
+                // A session handle alone could queue the whole stream locally.
+                for i in 0..STREAM_BYTES / BLOCK_BYTES {
+                    let chunk = vec![i as u8; BLOCK_BYTES];
+                    let sent = if i % 2 == 0 {
+                        channel.data_bytes(chunk).await
+                    } else {
+                        channel.extended_data_bytes(1, chunk).await
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                    written.fetch_add(BLOCK_BYTES, Ordering::Relaxed);
+                }
+                let _ = channel.data_bytes(STREAM_END).await;
+                let _ = channel.eof().await;
+                let _ = channel.exit_status(0).await;
+                let _ = channel.close().await;
+            });
+            return Ok(());
+        }
         session.data(id, "ready")
     }
 
@@ -233,6 +287,12 @@ impl server::Handler for Peer {
         if Some(id) == self.shell {
             if data == b"exit" {
                 session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)?;
+                self.shell = None;
+            } else if data == b"status-first" {
+                session.exit_status_request(id, 3)?;
+                session.data(id, "last output")?;
                 session.eof(id)?;
                 session.close(id)?;
                 self.shell = None;

@@ -1,6 +1,6 @@
 use crate::{
     integration,
-    options::{default_dir, normalize, within, Options, APP, PRODUCT, VERSION},
+    options::{default_dir, normalize, normalize_literal, within, Options, APP, PRODUCT, VERSION},
     payload::{self, unpack::Entry},
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ pub struct Report {
     pub links: Vec<String>,
     pub warnings: Vec<String>,
     pub deferred: bool,
+    pub data_removed: bool,
 }
 
 pub fn directory(options: &Options) -> String {
@@ -240,41 +241,107 @@ fn remove_empty(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn data_directory(install: &Path) -> io::Result<PathBuf> {
-    let custom = env::var("RUSHELL_DATA_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let raw = match &custom {
-        Some(path) => path.clone(),
-        None => format!(
-            r"{}\rushell",
-            env::var("APPDATA").map_err(io::Error::other)?
-        ),
-    };
-    let path = normalize(&raw).map_err(io::Error::other)?;
+fn personal_directories() -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = [
+        dirs::home_dir(),
+        dirs::data_dir(),
+        dirs::data_local_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::audio_dir(),
+        dirs::picture_dir(),
+        dirs::video_dir(),
+        dirs::public_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // Also protect the conventional paths if a known folder was redirected.
+    if let Some(profile) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        for name in [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Music",
+            "Pictures",
+            "Videos",
+        ] {
+            dirs.push(profile.join(name));
+        }
+    }
+    dirs
+}
+
+fn data_directory(
+    custom: Option<&Path>,
+    default: Option<&Path>,
+    install: &Path,
+    exe: &Path,
+    personal: &[PathBuf],
+) -> io::Result<PathBuf> {
+    let raw = custom
+        .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty())
+        .or(default)
+        .ok_or_else(|| io::Error::other("无法确定用户数据目录"))?;
+    let path = normalize_literal(
+        raw.to_str()
+            .ok_or_else(|| io::Error::other("用户数据路径编码无效"))?,
+    )
+    .map_err(io::Error::other)?;
     let root = PathBuf::from(&path);
+    // validate_root checks every existing component for reparse points, then
+    // rejects aliases whose canonical name differs from the normalized path.
     validate_root(&root)?;
-    if within(&install.to_string_lossy(), &path)
+    let meta = fs::symlink_metadata(&root)?;
+    if !meta.is_dir()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || root.parent().is_none()
+    {
+        return Err(io::Error::other("用户数据路径必须是非根目录的普通文件夹"));
+    }
+    let contains = |other: &Path| {
+        let full = other.canonicalize().unwrap_or_else(|_| other.to_owned());
+        let full = full.to_string_lossy();
+        within(full.strip_prefix(r"\\?\").unwrap_or(&full), &path)
+    };
+    if contains(install)
         || within(&path, &install.to_string_lossy())
-        || within(&env::current_exe()?.to_string_lossy(), &path)
-        || root.join(".git").exists()
-        || root.join("Cargo.toml").exists()
+        || contains(exe)
+        || personal.iter().any(|dir| contains(dir))
+        || root.join(".git").try_exists()?
+        || root.join("Cargo.toml").try_exists()?
     {
         return Err(io::Error::other(
-            "用户数据目录与程序或项目目录冲突，已停止清理",
+            "用户数据目录与程序、个人文件夹或项目目录冲突",
         ));
     }
-    if custom.is_some()
-        && root.exists()
-        && fs::read_dir(&root)?.next().is_some()
-        && !root.join("config.json").is_file()
-        && !root.join("conn").is_dir()
-    {
-        return Err(io::Error::other(
-            "无法确认 RUSHELL_DATA_DIR 是客户端数据目录，已停止清理",
-        ));
+    // A redirected default must never grant a marker exemption to its target.
+    let is_default = default
+        .and_then(Path::to_str)
+        .and_then(|p| normalize_literal(p).ok())
+        .is_some_and(|p| p.to_lowercase() == path.to_lowercase());
+    if !is_default {
+        let marker = fs::symlink_metadata(root.join(".rushell-data"));
+        if !marker.is_ok_and(|m| {
+            m.is_file() && m.len() > 0 && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        }) {
+            return Err(io::Error::other(
+                "目录缺少 RuShell 数据标记 .rushell-data，已跳过删除",
+            ));
+        }
     }
     Ok(root)
+}
+
+fn purge_data(report: &mut Report, target: io::Result<PathBuf>) {
+    match target {
+        Err(e) => report.warnings.push(format!("已跳过用户数据清理，{e}")),
+        Ok(root) => match fs::remove_dir_all(root) {
+            Ok(()) => report.data_removed = true,
+            Err(e) => report.warnings.push(format!("用户数据清理失败，{e}")),
+        },
+    }
 }
 
 fn uninstall(
@@ -301,10 +368,6 @@ fn uninstall(
     {
         return Err(io::Error::other("未找到此目录的 RuShell 安装记录"));
     }
-    let data = options
-        .purge_data
-        .then(|| data_directory(dir))
-        .transpose()?;
     // Fail before removing support files if the client is still running.
     remove_file(&dir.join(APP)).map_err(|e| io::Error::other(format!("请先退出 RuShell。{e}")))?;
     let mut parents = BTreeSet::new();
@@ -321,14 +384,23 @@ fn uninstall(
     for sub in parents.iter().rev() {
         remove_empty(sub)?;
     }
-    if let Some(data) = data {
+    let mut report = Report::default();
+    if options.purge_data {
         progress(0.84, "正在删除用户数据");
-        if data.try_exists()? {
-            fs::remove_dir_all(data)?;
-        }
+        let custom = env::var_os("RUSHELL_DATA_DIR").map(PathBuf::from);
+        let default = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("rushell"));
+        let target = data_directory(
+            custom.as_deref(),
+            default.as_deref(),
+            dir,
+            &current,
+            &personal_directories(),
+        );
+        purge_data(&mut report, target);
     }
     progress(0.89, "正在移除快捷方式");
-    let mut report = Report::default();
     report.links = integration::shortcuts(options, dir, &mut report.warnings);
     progress(0.97, "正在移除卸载入口");
     integration::unregister(&dir.to_string_lossy())?;
@@ -366,6 +438,160 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn guarded_path(root: &Path, default: Option<&Path>, temp: &Path) -> io::Result<PathBuf> {
+        data_directory(
+            Some(root),
+            default,
+            &temp.join("apps/RuShell"),
+            &temp.join("tools/setup.exe"),
+            &[temp.join("personal/Documents")],
+        )
+    }
+
+    #[test]
+    fn system_paths_and_relative_paths_are_rejected_before_removal() {
+        for raw in [
+            r"C:\",
+            "C:",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)\Example",
+            "relative",
+            r"..\data",
+            r"%APPDATA%\rushell",
+            r"\\server\share\data",
+        ] {
+            assert!(normalize_literal(raw).is_err());
+        }
+        for key in [
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+        ] {
+            if let Ok(value) = env::var(key) {
+                assert!(normalize_literal(&value).is_err(), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn marker_cannot_override_install_exe_personal_or_project_protection() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        for name in [
+            "apps",
+            "apps/RuShell",
+            "apps/RuShell/subdir",
+            "tools",
+            "personal",
+            "personal/Documents",
+            "project",
+            "repository",
+        ] {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(".rushell-data"), b"RuShell data directory\n").unwrap();
+            if name == "project" {
+                fs::write(dir.join("Cargo.toml"), b"").unwrap();
+            }
+            if name == "repository" {
+                fs::create_dir(dir.join(".git")).unwrap();
+            }
+            assert!(guarded_path(&dir, Some(&dir), base).is_err(), "{name}");
+        }
+        let path = base.join("missing");
+        assert!(guarded_path(&path, Some(&path), base).is_err());
+        fs::write(&path, b"file").unwrap();
+        assert!(guarded_path(&path, Some(&path), base).is_err());
+    }
+
+    #[test]
+    fn custom_data_needs_an_ordinary_nonempty_marker_and_failure_only_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("custom");
+        let default = temp.path().join("other");
+        fs::create_dir(&root).unwrap();
+        let resolve = || guarded_path(&root, Some(&default), temp.path());
+        assert!(resolve().is_err());
+        fs::write(root.join("config.json"), b"{}").unwrap();
+        fs::create_dir(root.join("conn")).unwrap();
+        let mut report = Report::default();
+        purge_data(&mut report, resolve());
+        assert!(!report.data_removed);
+        assert!(report.warnings[0].contains("目录缺少 RuShell 数据标记 .rushell-data，已跳过删除"));
+        assert!(root.join("config.json").is_file());
+        let marker = root.join(".rushell-data");
+        fs::create_dir(&marker).unwrap();
+        assert!(resolve().is_err());
+        fs::remove_dir(&marker).unwrap();
+        fs::write(&marker, b"").unwrap();
+        assert!(resolve().is_err());
+        fs::write(&marker, b"RuShell data directory\n").unwrap();
+        let mut success = Report::default();
+        purge_data(&mut success, resolve());
+        assert!(success.data_removed);
+        assert!(success.warnings.is_empty());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn only_normalized_default_directory_is_exempt_even_with_custom_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let default = temp.path().join("rushell");
+        let neighbour = temp.path().join("rushell-other");
+        fs::create_dir(&default).unwrap();
+        fs::create_dir(&neighbour).unwrap();
+        fs::write(default.join("legacy"), b"old").unwrap();
+        assert!(guarded_path(&neighbour, Some(&default), temp.path()).is_err());
+        let alias = temp.path().join("RuShell");
+        assert!(guarded_path(&alias, Some(&default), temp.path()).is_ok());
+        for custom in [None, Some(Path::new("  "))] {
+            let result = data_directory(
+                custom,
+                Some(&default),
+                &temp.path().join("app"),
+                &temp.path().join("setup.exe"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(result, default);
+        }
+        let mut report = Report::default();
+        purge_data(
+            &mut report,
+            guarded_path(&default, Some(&default), temp.path()),
+        );
+        assert!(report.data_removed);
+        assert!(!default.exists());
+        assert!(neighbour.exists());
+    }
+
+    #[test]
+    fn redirected_root_ancestor_and_marker_are_refused() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir_all(real.join("data")).unwrap();
+        fs::write(real.join("data/.rushell-data"), b"RuShell data directory\n").unwrap();
+        if let Err(e) = symlink_dir(&real, &link) {
+            if e.raw_os_error() == Some(1314) {
+                return;
+            } // Missing SeCreateSymbolicLinkPrivilege.
+            panic!("symlink_dir failed: {e}");
+        }
+        assert!(guarded_path(&link, Some(&link), base).is_err());
+        assert!(guarded_path(&link.join("data"), None, base).is_err());
+        symlink_file(real.join("data/.rushell-data"), real.join(".rushell-data")).unwrap();
+        assert!(guarded_path(&real, None, base).is_err());
+        assert!(real.join("data/.rushell-data").exists());
+    }
 
     #[test]
     fn existing_java_client_is_protected_without_reserving_a_drive_path() {

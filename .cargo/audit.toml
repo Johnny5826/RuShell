@@ -1,0 +1,5 @@
+[advisories]
+# zbus 6.9.0 is only pulled in by gpui_platform_linux. The release workflow
+# checks that zbus is absent from all five Windows/macOS dependency trees.
+# Remove this exception after updating zbus to >=6.10.0 or before adding Linux.
+ignore = ["RUSTSEC-2026-0740"]

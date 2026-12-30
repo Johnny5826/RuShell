@@ -111,18 +111,19 @@ fn rdp_switches_protocol_validates_size_and_round_trips_options() {
     f.session
         .extra
         .insert(KEY_PATH.into(), "example.key".into());
-    f.session
-        .extra
-        .insert("private_key_passphrase".into(), encode("demo").into());
+    f.session.extra.insert(
+        "private_key_passphrase".into(),
+        String::from("fsv1:demo").into(),
+    );
     f.path = "example.key".into();
-    f.session.password = encode("demo");
+    f.session.password = String::from("fsv1:demo");
     f.session.drivestoredirect = false;
     f.switch_type(CONNECTION_RDP);
     assert_eq!(
         (f.port.as_str(), f.width.as_str(), f.height.as_str()),
         ("3389", "1920", "1080")
     );
-    assert!(f.rdp_auto_login && !f.session.drivestoredirect);
+    assert!(!f.rdp_auto_login && !f.session.drivestoredirect);
     assert!(f.session.password.is_empty() && f.path.is_empty());
     assert_eq!(f.session.authentication_type, AUTH_PASSWORD);
     f.session.custom_size = true;
@@ -166,8 +167,7 @@ fn rdp_switches_protocol_validates_size_and_round_trips_options() {
         assert!(
             saved.custom_size && saved.fullscreen && saved.accelerate && !saved.drivestoredirect
         );
-        assert!(saved.password.starts_with("fsv1:"));
-        assert_eq!(decode(&saved.password).as_deref(), Some("demo"));
+        assert!(saved.password.is_empty());
         assert!(!auto_login(&saved));
         assert_eq!(Form::new(saved.clone()).finish().unwrap(), saved);
         let copy = duplicate(saved.clone());
@@ -220,7 +220,7 @@ fn existing_rdp_session_skips_ssh_and_legacy_secrets_until_edited() {
     assert!(rdp.credential_note.contains("旧密文"));
     assert_eq!(rdp.rdp_file, dir.path().join("rdp/existing.rdp"));
     assert_eq!(fs::read(&rdp.rdp_file).unwrap(), rdp_file_bytes(&session));
-    assert_eq!(calls.borrow().events, ["delete", "launch"]);
+    assert_eq!(calls.borrow().events, ["launch"]);
     a.reload();
     let saved = a.store.find_session("existing").unwrap();
     assert_eq!(saved.password, "legacy");
@@ -228,12 +228,15 @@ fn existing_rdp_session_skips_ssh_and_legacy_secrets_until_edited() {
     let mut form = Form::new(saved.clone());
     assert_eq!(form.finish().unwrap().password, "legacy");
     form.password = "demo".into();
+    form.rdp_auto_login = true;
     form.port = "3390".into();
     a.save_editor(&form).unwrap();
     a.reconnect();
+    assert!(a.pending_rdp.is_some());
+    a.approve_rdp(true);
     assert_eq!(
         calls.borrow().events,
-        ["delete", "launch", "delete", "kill", "store", "launch"]
+        ["launch", "delete", "kill", "store", "launch"]
     );
     assert_eq!(
         calls.borrow().targets[0],
@@ -251,24 +254,31 @@ fn rdp_login_opt_out_unreadable_password_and_store_failure_still_launch() {
         ("".to_string(), true, false, "未保存", 0),
         ("fsv1:".into(), true, false, "未保存", 0),
         ("fsv1:~1~x".into(), true, false, "未保存", 0),
-        (encode("demo"), false, false, "已清除", 0),
-        (encode("demo"), false, true, "delete error", 0),
-        (encode("demo"), true, true, "store error", 1),
-        (encode("demo"), true, false, "已写入", 1),
+        (String::from("fsv1:demo"), false, false, "未保存", 0),
+        (String::from("fsv1:demo"), false, true, "未保存", 0),
+        (String::from("fsv1:demo"), true, true, "store error", 1),
+        (String::from("fsv1:demo"), true, false, "已写入", 1),
     ] {
         let (_dir, mut a, calls) = with_fakes();
         let mut session = desktop();
         session.password = password;
-        if !enabled {
-            session.extra.insert(AUTO_LOGIN.into(), false.into());
-        }
+        session.extra.insert(AUTO_LOGIN.into(), enabled.into());
         calls.borrow_mut().store_error = failed;
         a.connect_session(session, None);
+        assert_eq!(a.pending_rdp.is_some(), writes == 1);
+        if writes == 1 {
+            a.approve_rdp(true);
+        }
         assert!(a.password.is_none() && a.editor.is_none());
         let rdp = current(&a);
         assert_eq!(rdp.phase, RdpPhase::Running);
         assert!(rdp.launched_at.is_some() && rdp.error.is_none());
         assert!(rdp.credential_note.contains(note));
+        let mut expected = rdp.session.clone();
+        expected
+            .extra
+            .insert(AUTO_LOGIN.into(), (writes == 1 && !failed).into());
+        assert_eq!(fs::read(&rdp.rdp_file).unwrap(), rdp_file_bytes(&expected));
         assert_eq!(calls.borrow().targets.len(), writes);
         assert_eq!(calls.borrow().paths, std::slice::from_ref(&rdp.rdp_file));
         if writes == 1 {
@@ -285,7 +295,7 @@ fn rdp_login_opt_out_unreadable_password_and_store_failure_still_launch() {
 fn rdp_invalid_endpoint_or_file_error_never_writes_credentials_or_launches() {
     let (dir, mut a, calls) = with_fakes();
     let mut s = desktop();
-    s.password = encode("demo");
+    s.password = String::from("fsv1:demo");
     s.port = 0;
     a.connect_session(s.clone(), None);
     s.port = 3389;
@@ -352,7 +362,7 @@ fn rdp_launch_wait_restart_and_cleanup() {
     a.reconnect();
     assert_eq!(
         calls.borrow().events,
-        ["delete", "launch", "delete", "launch", "delete", "launch", "kill", "delete", "launch"]
+        ["launch", "launch", "launch", "kill", "launch"]
     );
     a.config.confirm_close = true;
     a.close_tab(0);
@@ -370,10 +380,7 @@ fn rdp_launch_wait_restart_and_cleanup() {
     a.shutdown();
     assert!(!file.exists());
     drop(a);
-    assert_eq!(
-        calls.borrow().events,
-        ["delete", "launch", "kill", "delete", "launch", "kill"]
-    );
+    assert_eq!(calls.borrow().events, ["launch", "kill", "launch", "kill"]);
 }
 
 #[test]
@@ -416,7 +423,7 @@ fn rdp_kill_failure_keeps_child_for_retry_and_drop_closes_it() {
     a.connect_session(desktop(), None);
     calls.borrow_mut().kill_error = true;
     a.reconnect();
-    assert_eq!(calls.borrow().events, ["delete", "launch", "kill"]);
+    assert_eq!(calls.borrow().events, ["launch", "kill"]);
     assert!(current(&a).child.is_some());
     assert!(current(&a)
         .error
@@ -425,7 +432,7 @@ fn rdp_kill_failure_keeps_child_for_retry_and_drop_closes_it() {
         .contains("demo kill error"));
     calls.borrow_mut().kill_error = false;
     drop(a);
-    assert_eq!(calls.borrow().events, ["delete", "launch", "kill", "kill"]);
+    assert_eq!(calls.borrow().events, ["launch", "kill", "kill"]);
 }
 
 #[test]
@@ -445,16 +452,20 @@ fn rdp_quick_submit_password_is_optional_and_remember_controls_local_storage() {
             assert!(a.password.is_none() && a.drafts.is_empty());
             assert_eq!(current(&a).phase, RdpPhase::Running);
             assert_eq!(calls.borrow().paths.len(), 1);
-            assert_eq!(
-                calls.borrow().targets.len(),
-                usize::from(!password.is_empty())
-            );
+            assert!(calls.borrow().targets.is_empty());
             a.reload();
             assert_eq!(a.store.sessions().len(), usize::from(remember));
             if remember {
                 let saved = &a.store.sessions()[0];
-                assert!(saved.is_rdp() && auto_login(saved));
-                assert_eq!(saved.password, encode(password));
+                assert!(saved.is_rdp() && !auto_login(saved));
+                assert!(saved.password.is_empty());
+                assert_eq!(
+                    saved_password(saved, a.secrets.as_ref())
+                        .unwrap()
+                        .as_deref()
+                        .unwrap_or_default(),
+                    password
+                );
                 assert!(!saved.drivestoredirect);
             }
         }
@@ -487,15 +498,15 @@ fn mixed_tabs_do_not_dispatch_input_probe_or_sftp_to_rdp() {
     a.remove_tab(0);
     assert!(a.quick_open());
     assert_eq!(a.drafts[0].session.host, "draft");
-    assert_eq!(calls.borrow().events, ["delete", "launch", "kill"]);
+    assert_eq!(calls.borrow().events, ["launch", "kill"]);
 }
 
 #[test]
 fn editing_one_off_rdp_does_not_remember_temporary_password() {
     let (_dir, mut a, _) = with_fakes();
     let mut session = desktop();
-    session.password = encode("demo");
-    a.connect_rdp(session, None);
+    session.password = String::from("fsv1:demo");
+    a.request_rdp_connection(session, None);
     a.edit_rdp_tab();
     let form = a.editor.take().unwrap();
     assert!(form.password.is_empty() && form.session.password.is_empty());
@@ -505,7 +516,7 @@ fn editing_one_off_rdp_does_not_remember_temporary_password() {
 fn export_uses_latest_saved_settings_and_cleanup_preserves_export() {
     let (dir, mut a, _) = with_fakes();
     let mut session = desktop();
-    a.connect_rdp(session.clone(), None);
+    a.request_rdp_connection(session.clone(), None);
     session.host = "192.0.2.32".into();
     a.store.upsert_session(session.clone()).unwrap();
     a.export_current();
@@ -546,10 +557,12 @@ fn demo_flag_only_affects_the_startup_demo_tab() {
     assert_eq!(current(&a).session.host, "192.0.2.99");
     assert!(calls.borrow().events.is_empty());
     let mut session = desktop();
-    session.password = encode("demo");
+    session.password = String::from("fsv1:demo");
+    session.extra.insert(AUTO_LOGIN.into(), true.into());
     session.access_time = 0;
     a.store.upsert_session(session.clone()).unwrap();
     a.connect_session(session, None);
+    a.approve_rdp(true);
     assert_eq!(a.tabs.len(), 2);
     assert!(!a.tabs[1].demo);
     assert_eq!(calls.borrow().events, ["store", "launch"]);
@@ -566,6 +579,7 @@ fn demo_flag_only_affects_the_startup_demo_tab() {
 fn disabling_auto_login_cleans_old_targets_only_after_a_successful_save() {
     let (_dir, mut a, calls) = with_fakes();
     let mut old = desktop();
+    old.extra.insert(AUTO_LOGIN.into(), true.into());
     old.port = 3391;
     a.store.upsert_session(old.clone()).unwrap();
     let mut form = Form::new(old);
@@ -662,4 +676,37 @@ fn endpoint_validation_accepts_ipv6_and_rejects_embedded_port() {
         crate::credentials::valid_endpoint(&session),
         Err("主机地址包含端口或非法冒号，请分别填写主机与端口")
     );
+}
+
+#[test]
+fn consent_binds_password_and_never_writes_on_cancel_one_time_or_demo() {
+    let (_dir, mut app, calls) = with_fakes();
+    let mut session = desktop();
+    assert!(!auto_login(&session) && !session.drivestoredirect);
+    session.drivestoredirect = true;
+    app.connect_session(session.clone(), None);
+    assert_eq!(app.dialog_name(), Some("远程桌面连接授权"));
+    app.cancel_dialog();
+    assert!(app.tabs.is_empty() && app.pending_rdp.is_none() && calls.borrow().events.is_empty());
+    app.connect_session(session.clone(), None);
+    app.submit_form();
+    assert_eq!(calls.borrow().events, ["launch"]);
+    session.drivestoredirect = false;
+    session.extra.insert(AUTO_LOGIN.into(), true.into());
+    app.secrets.set(&password_key(&session.id), "demo").unwrap();
+    app.connect_session(session.clone(), None);
+    assert!(app.pending_rdp.as_ref().unwrap().password.is_some());
+    app.approve_rdp(false);
+    assert_eq!(calls.borrow().events, ["launch", "launch"]);
+    assert!(current(&app).credential_note.contains("仅本次"));
+    app.connect_session(session.clone(), None);
+    app.approve_rdp(true);
+    assert_eq!(
+        calls.borrow().events,
+        ["launch", "launch", "store", "launch"]
+    );
+    session.drivestoredirect = true;
+    app.connect_rdp_with(session, None, true, false);
+    assert!(app.pending_rdp.is_none() && current(&app).credential_note.contains("演示"));
+    assert_eq!(calls.borrow().targets.len(), 1);
 }

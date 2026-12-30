@@ -13,9 +13,49 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VERSION: '0.1.0'
+  VERSION: '0.2.0'
 
 jobs:
+  audit:
+    name: Audit dependencies and licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
+          targets: x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+          fallback: none
+      - name: Check the scope of the Linux-only zbus advisory exception
+        shell: bash
+        run: |
+          for target in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo tree --locked --target "$target" --prefix none --format '{p}' > "$RUNNER_TEMP/packages.txt"
+            if grep -q '^zbus v' "$RUNNER_TEMP/packages.txt"; then
+              echo "::error::zbus is now used on $target. Review RUSTSEC-2026-0740 and remove the exception."
+              exit 1
+            fi
+          done
+      - run: cargo audit
+      - name: Check declared dependency licenses
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/deny.toml" <<'TOML'
+          [licenses]
+          allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+          exceptions = [
+            { name = "cbindgen", allow = ["MPL-2.0"] },
+            { name = "dwrote", allow = ["MPL-2.0"] },
+            { name = "option-ext", allow = ["MPL-2.0"] },
+          ]
+          TOML
+          cargo deny --locked --config "$RUNNER_TEMP/deny.toml" check licenses
+
   windows:
     name: Windows ${{ matrix.arch }}
     strategy:
@@ -33,11 +73,12 @@ jobs:
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.101.0"
           targets: ${{ matrix.target }}
       - name: Build client
         run: cargo build --release --locked -p fs-app --target ${{ matrix.target }}
@@ -62,7 +103,7 @@ jobs:
           }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item -LiteralPath "$bin/fs-setup.exe" -Destination "dist/RuShell-Setup-$env:VERSION-${{ matrix.arch }}.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-${{ matrix.arch }}
           path: dist/RuShell-Setup-${{ env.VERSION }}-${{ matrix.arch }}.exe
@@ -85,11 +126,12 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.101.0"
           targets: ${{ matrix.target }}
       - name: Check Metal compiler for GPUI
         run: |
@@ -101,7 +143,7 @@ jobs:
         run: cargo build --release --locked -p fs-app --target ${{ matrix.target }}
       - name: Create and verify app and disk image
         run: bash scripts/package_macos.sh ${{ matrix.target }} ${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-${{ matrix.arch }}
           path: dist/RuShell-${{ env.VERSION }}-macos-${{ matrix.arch }}.dmg
@@ -110,30 +152,78 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [windows, macos]
+    needs: [audit, windows, macos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Check release tag
+        run: test "$GITHUB_REF_NAME" = "v$VERSION"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          path: source
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
+          targets: x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release
           merge-multiple: true
-      - name: Verify version and package set, then generate SHA-256 checksums
+      - name: Generate CycloneDX SBOM from the locked Cargo dependency graph
+        shell: bash
+        run: |
+          cargo metadata --manifest-path source/Cargo.toml --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          graph = json.loads((Path(os.environ["RUNNER_TEMP"]) / "metadata.json").read_bytes())
+          # Cargo IDs contain absolute paths for local packages. Use portable package URLs instead.
+          refs = {p["id"]: f'pkg:cargo/{p["name"]}@{p["version"]}' for p in graph["packages"]}
+          if len(set(refs.values())) != len(refs):
+              raise ValueError("Ambiguous Cargo package URLs")
+          root = {"type": "application", "name": "RuShell", "version": version, "bom-ref": "RuShell"}
+          components = []
+          for p in graph["packages"]:
+              ref = refs[p["id"]]
+              item = {"type": "library", "name": p["name"], "version": p["version"],
+                      "bom-ref": ref, "purl": ref}
+              if p["license"]:
+                  # Older Cargo manifests use '/' for a choice of licenses.
+                  item["licenses"] = [{"expression": re.sub(r"\s*/\s*", " OR ", p["license"])}]
+              components.append(item)
+          dependencies = [{"ref": "RuShell", "dependsOn": [refs[i] for i in graph["workspace_members"]]}]
+          for node in graph["resolve"]["nodes"]:
+              dependencies.append({"ref": refs[node["id"]], "dependsOn": [refs[i] for i in node["dependencies"]]})
+          bom = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+                 "metadata": {"component": root}, "components": components, "dependencies": dependencies}
+          with Path(f"release/RuShell-{version}-sbom.cdx.json").open("x", encoding="utf-8") as out:
+              json.dump(bom, out, ensure_ascii=False, indent=2)
+              out.write("\n")
+          PY
+      - name: Verify packages and SBOM, then generate SHA-256 checksums
         working-directory: release
         shell: bash
         run: |
-          test "$GITHUB_REF_NAME" = "v$VERSION"
-          expected=(RuShell-Setup-"$VERSION"-{x64,x86,arm64}.exe RuShell-"$VERSION"-macos-{x64,arm64}.dmg)
+          shopt -s nullglob dotglob
+          expected=(RuShell-Setup-"$VERSION"-{x64,x86,arm64}.exe RuShell-"$VERSION"-macos-{x64,arm64}.dmg RuShell-"$VERSION"-sbom.cdx.json)
           actual=(*)
           test "${#actual[@]}" -eq "${#expected[@]}"
           for package in "${expected[@]}"; do
-            test -s "$package" || { echo "Missing or empty package: $package"; exit 1; }
+            [[ -f "$package" && -s "$package" && ! -L "$package" ]] || { echo "Invalid or empty file: $package"; exit 1; }
           done
-          sha256sum * > SHA256SUMS.txt
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: 'release/*'
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           token: ${{ github.token }}
           tag_name: ${{ github.ref_name }}
@@ -143,6 +233,11 @@ jobs:
           fail_on_unmatched_files: true
           files: release/*
           body: |
+            ## RuShell ${{ env.VERSION }} 安全更新
+            - 保存的凭据改用 Windows DPAPI 或 macOS 钥匙串。首次连接 SSH 主机时请核对并确认密钥指纹。
+            - 命令历史可关闭、清空。RDP 自动登录与驱动器重定向默认关闭，连接前请核对授权。
+            - 文件传输遇到重名默认自动改名，避免覆盖。新增数据与安全清单，卸载清理自定义数据目录时校验标记。
+
             ## Windows
             - Intel / AMD 64 位 · `RuShell-Setup-${{ env.VERSION }}-x64.exe`
             - Intel / AMD 32 位 · `RuShell-Setup-${{ env.VERSION }}-x86.exe`
@@ -154,8 +249,10 @@ jobs:
             - Intel · `RuShell-${{ env.VERSION }}-macos-x64.dmg`
             - Apple 芯片 · `RuShell-${{ env.VERSION }}-macos-arm64.dmg`
 
+            部署目标为 macOS 11.0，GPUI 预编译 Metal 着色器以 12.0 为目标，建议使用 macOS 12 或更高版本。macOS 11 的图形兼容性尚未实机验证。
             打开磁盘映像，将 RuShell.app 拖入“应用程序”。应用仅有 ad-hoc 签名，未经 Apple 公证。
             确认来源可信并校验后，可右键点按应用并选“打开”。如系统仍阻止启动，可在“系统设置 → 隐私与安全性”中选择“仍要打开”。
 
             ## 校验
-            `SHA256SUMS.txt` 列出以上五个文件的 SHA-256。Windows 使用 `Get-FileHash 文件名 -Algorithm SHA256`，macOS 使用 `shasum -a 256 文件名`。
+            `SHA256SUMS.txt` 覆盖五个安装包和依赖清单 `RuShell-${{ env.VERSION }}-sbom.cdx.json`。Windows 使用 `Get-FileHash 文件名 -Algorithm SHA256`，macOS 使用 `shasum -a 256 文件名`。
+            可用 `gh attestation verify 文件名 --repo ${{ github.repository }} --source-ref refs/tags/v${{ env.VERSION }}` 核验构建来源。详见[安全说明](https://github.com/${{ github.repository }}/blob/v${{ env.VERSION }}/docs/SECURITY.md)。

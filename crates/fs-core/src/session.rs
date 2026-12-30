@@ -120,7 +120,7 @@ impl Default for SessionConfig {
             description: String::new(),
             proxy_id: default_proxy(),
             authentication_type: AUTH_PASSWORD,
-            drivestoredirect: true,
+            drivestoredirect: false,
             delete_key_sequence: 0,
             password: String::new(),
             modified_time: 0,
@@ -169,6 +169,7 @@ impl SessionConfig {
         }
     }
 
+    /// Drive redirection and acceleration require an explicit opt-in.
     pub fn new_rdp(parent_id: &str, name: &str, host: &str, user: &str) -> Self {
         Self {
             conection_type: CONNECTION_RDP,
@@ -176,7 +177,7 @@ impl SessionConfig {
             height: 1080,
             custom_size: false,
             fullscreen: false,
-            drivestoredirect: true,
+            drivestoredirect: false,
             accelerate: false,
             authentication_type: AUTH_PASSWORD,
             ..Self::new(parent_id, name, host, 3389, user)
@@ -226,12 +227,12 @@ impl SessionConfig {
             .collect()
     }
 
+    /// Only historical fsv1 records can be migrated. New credentials live in the OS store.
     pub fn is_legacy_encrypted_password(&self) -> bool {
         !self.password.is_empty() && !self.password.starts_with("fsv1:")
     }
 
-    /// RuShell prompts for a password instead of decrypting or sending legacy
-    /// ciphertext. The local `fsv1:` format provides reversible obfuscation.
+    /// An unknown legacy cipher must be re-entered. Never send it as plaintext.
     pub fn needs_password_input(&self) -> bool {
         self.is_legacy_encrypted_password()
     }

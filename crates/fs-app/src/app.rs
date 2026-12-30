@@ -12,7 +12,7 @@ use fs_core::{
 use fs_panels::MonitorData;
 use fs_ui_kit::IconCache;
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -39,8 +39,12 @@ impl AppArgs {
                 "--demo-view" => {
                     let view = args.next().ok_or("--demo-view 缺少页面")?;
                     match view.as_str() {
-                        "quick" | "quick-new" | "sessions" | "editor" | "password" => {}
-                        "monitor" | "files" | "settings" | "data-dir" => out.demo = true,
+                        "quick" | "quick-new" | "quick-rdp" | "sessions" | "editor"
+                        | "password" => {}
+                        "monitor" | "files" | "settings" | "data-dir" | "host-key"
+                        | "known-hosts" | "rdp-consent" | "data-security" | "quick-param" => {
+                            out.demo = true
+                        }
                         "rdp" | "rdp-edit" => {
                             out.demo_rdp = true;
                             out.demo_rdp_edit = view == "rdp-edit";
@@ -94,11 +98,17 @@ pub enum Confirm {
     Session(String),
     Folder(String),
     Command(usize, usize),
+    ClearSecrets,
 }
 pub struct RuShellApp {
     pub paths: AppPaths,
     pub config: AppConfig,
     pub store: SessionStore,
+    pub secrets: Box<dyn fs_security::SecretStore>,
+    pub pending_host_keys: VecDeque<crate::connection::HostKeyPrompt>,
+    pub pending_rdp: Option<crate::rdp::PendingRdp>,
+    pub failed_transfers: Vec<crate::files::FailedTransfer>,
+    pub known_hosts: Option<Result<Vec<fs_ssh::KnownHostEntry>, String>>,
     pub themes: Vec<TerminalTheme>,
     pub theme_index: usize,
     pub fonts: Vec<String>,
@@ -123,12 +133,14 @@ pub struct RuShellApp {
     pub selected: String,
     pub expanded: HashSet<String>,
     pub settings: bool,
+    pub inventory: Option<crate::security::Inventory>,
     pub data_dir_dialog: Option<DataDirDialog>,
     pub help: bool,
     pub system_info: bool,
     pub editor: Option<Form>,
     pub password: Option<(SessionConfig, String, bool, Option<u64>)>,
     pub folder: Option<FolderConfig>,
+    pub quick_input: Option<(String, zeroize::Zeroizing<String>)>,
     pub command_editor: Option<(usize, Option<usize>, QuickCommand)>,
     pub confirm: Option<Confirm>,
     pub quit: bool,
@@ -148,13 +160,21 @@ impl RuShellApp {
                 None
             };
         let data_dir = args.data_dir.as_deref().or(demo_data_dir.as_deref());
-        let paths = AppPaths::resolve(data_dir);
+        let mut paths = AppPaths::resolve(data_dir);
+        if args.demo_view.as_deref() == Some("data-security") {
+            // The inventory screenshot must not read or expose the user's actual directory pointer.
+            paths =
+                AppPaths::resolve_with_anchor(Some(&paths.root), &paths.root.join("demo-anchor"));
+        }
         Self::load_from_paths(args, paths)
     }
 
     pub(crate) fn load_from_paths(args: AppArgs, mut paths: AppPaths) -> Result<Self, String> {
         paths.ensure_dirs()?;
-        let store = SessionStore::load(&paths.conn_dir)?;
+        let mut store = SessionStore::load(&paths.conn_dir)?;
+        let secrets = crate::credentials::open_secrets(&paths.root);
+        let migration =
+            crate::credentials::migrate_legacy_credentials(&mut store, secrets.as_ref());
         let mut config = load_config(&paths.config_path);
         if !paths.config_path.is_file() {
             config.bg_img_enable = false;
@@ -178,6 +198,11 @@ impl RuShellApp {
             paths,
             config,
             store,
+            secrets,
+            pending_host_keys: VecDeque::new(),
+            pending_rdp: None,
+            failed_transfers: vec![],
+            known_hosts: None,
             themes,
             theme_index: 0,
             fonts,
@@ -202,12 +227,14 @@ impl RuShellApp {
             selected: String::new(),
             expanded: HashSet::new(),
             settings: false,
+            inventory: None,
             data_dir_dialog: None,
             help: false,
             system_info: false,
             editor: None,
             password: None,
             folder: None,
+            quick_input: None,
             command_editor: None,
             confirm: None,
             quit: false,
@@ -215,6 +242,7 @@ impl RuShellApp {
             dirty: None,
         };
         app.apply_settings();
+        app.reload_failures();
         if fallback {
             app.notify("原下载目录不可用，已使用数据目录下的 downloads。");
         }
@@ -224,7 +252,7 @@ impl RuShellApp {
         if args.demo_rdp || args.demo_rdp_edit {
             let session =
                 SessionConfig::new_rdp("root", "演示工作站", "192.168.10.20", "Administrator");
-            app.connect_rdp_with(session, None, true);
+            app.connect_rdp_with(session, None, true, false);
             if args.demo_rdp_edit {
                 app.edit_rdp_tab();
             }
@@ -233,15 +261,24 @@ impl RuShellApp {
             app.demo_view(&view)?;
         }
         if args.demo_connect {
-            let mut session = SessionConfig::new("root", "SSH 回环测试", "127.0.0.1", 2222, "demo");
-            session.password = crate::credentials::encode("demo");
-            app.connect_session(session, None);
+            let session = SessionConfig::new("root", "SSH 回环测试", "127.0.0.1", 2222, "demo");
+            app.connect_ssh(
+                session,
+                None,
+                fs_ssh::SshAuth::Password("demo".into()),
+                fs_ssh::HostKeyPolicy::AcceptNew,
+            );
         }
         if !app.store.warnings.is_empty() {
             app.notify(format!(
                 "有 {} 个会话文件无法读取",
                 app.store.warnings.len()
             ));
+        }
+        if let Some(first) = migration.first() {
+            app.notify(format!("{} 条凭据警告 · {first}", migration.len()));
+        } else if !app.secrets.available() {
+            app.notify("系统凭据存储不可用，无法保存密码或私钥口令");
         }
         Ok(app)
     }
@@ -471,8 +508,11 @@ impl RuShellApp {
                     return;
                 }
             } else {
+                let id = self.tabs[index].id;
+                self.pending_host_keys.retain(|p| p.tab_id != id);
                 self.tabs[index].end(Status::Disconnected, "已关闭".into());
             }
+            self.flush_failures();
             let removed = self.tabs.remove(index);
             if let Some(rdp) = &removed.rdp {
                 self.cleanup_rdp_file(&rdp.rdp_file);
@@ -489,6 +529,11 @@ impl RuShellApp {
     }
     pub fn modal(&self) -> bool {
         self.settings
+            || !self.pending_host_keys.is_empty()
+            || self.pending_rdp.is_some()
+            || self.known_hosts.is_some()
+            || self.inventory.is_some()
+            || self.pending_conflict().is_some()
             || self.data_dir_dialog.is_some()
             || self.help
             || self.system_info
@@ -496,6 +541,7 @@ impl RuShellApp {
             || self.password.is_some()
             || self.quick_dialog_open()
             || self.folder.is_some()
+            || self.quick_input.is_some()
             || self.command_editor.is_some()
             || self.confirm.is_some()
     }

@@ -2,10 +2,18 @@
 use crate::{
     app::{now_secs, RuShellApp},
     connection::{Status, TerminalTab},
-    credentials::{decode, valid_endpoint},
+    credentials::{saved_password, valid_endpoint},
     files::unique_name,
 };
 use fs_core::SessionConfig;
+use zeroize::Zeroizing;
+
+pub struct PendingRdp {
+    pub session: SessionConfig,
+    pub replace: Option<u64>,
+    pub password: Option<Zeroizing<String>>,
+    pub preview: bool,
+}
 use std::{
     ffi::OsString,
     fs,
@@ -31,7 +39,7 @@ pub fn auto_login(s: &SessionConfig) -> bool {
     s.extra
         .get(AUTO_LOGIN)
         .and_then(|v| v.as_bool())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 pub(crate) fn dimensions(s: &SessionConfig) -> (i32, i32) {
@@ -77,6 +85,8 @@ pub fn rdp_file_text(session: &SessionConfig) -> String {
     let mode = if session.fullscreen { 2 } else { 1 };
     let drives = if session.drivestoredirect { "*" } else { "" };
     let network = u8::from(session.accelerate);
+    let prompt = u8::from(!auto_login(session));
+    let clipboard = u8::from(session.drivestoredirect);
     format!(
         "full address:s:{host}:{port}\r\n\
          username:s:{user}\r\n\
@@ -91,7 +101,7 @@ pub fn rdp_file_text(session: &SessionConfig) -> String {
          disable wallpaper:i:1\r\n\
          allow font smoothing:i:1\r\n\
          allow desktop composition:i:1\r\n\
-         redirectclipboard:i:1\r\n\
+         redirectclipboard:i:{clipboard}\r\n\
          redirectprinters:i:0\r\n\
          redirectcomports:i:0\r\n\
          redirectsmartcards:i:0\r\n\
@@ -100,7 +110,7 @@ pub fn rdp_file_text(session: &SessionConfig) -> String {
          videoplaybackmode:i:1\r\n\
          authentication level:i:2\r\n\
          promptcredentialonce:i:1\r\n\
-         prompt for credentials:i:0\r\n\
+         prompt for credentials:i:{prompt}\r\n\
          enablecredsspsupport:i:1\r\n\
          remoteapplicationmode:i:0\r\n\
          negotiate security layer:i:1\r\n\
@@ -211,43 +221,20 @@ fn redact_credential_error(mut error: String, password: Option<&str>) -> String 
     error
 }
 
-fn store_credentials(session: &SessionConfig, store: &mut dyn CredentialStore) -> String {
+fn store_credentials(
+    session: &SessionConfig,
+    password: &str,
+    store: &mut dyn CredentialStore,
+) -> Result<(), String> {
     let targets = credential_targets(&session.host, session.port);
-    let decoded_password = decode(&session.password).filter(|p| !p.is_empty());
-    if !auto_login(session) {
-        return match store.delete(&targets) {
-            Ok(()) => "自动登录已关闭，已清除已有 Windows 凭据".into(),
-            Err(e) => format!(
-                "自动登录已关闭；未能清除已有凭据（{}），Windows 仍可能使用旧凭据",
-                redact_credential_error(e, decoded_password.as_deref())
-            ),
-        };
-    }
-    let Some(password) = decoded_password else {
-        let failure = |e: String| {
+    store
+        .store(&targets, &single_line(&session.user_name), password)
+        .map_err(|e| {
             format!(
-                "未保存密码，清除旧凭据失败（{}），Windows 仍可能使用旧凭据",
-                redact_credential_error(e, None)
+                "写入凭据失败 · {}，请在 Windows 提示时输入",
+                redact_credential_error(e, Some(password))
             )
-        };
-        return match store.delete(&targets) {
-            Ok(()) => {
-                if session.is_legacy_encrypted_password() {
-                    "未保存密码，已清除旧凭据，将由 Windows 提示输入（旧密文不可用）".into()
-                } else {
-                    "未保存密码，已清除旧凭据，将由 Windows 提示输入".into()
-                }
-            }
-            Err(e) => failure(e),
-        };
-    };
-    match store.store(&targets, &single_line(&session.user_name), &password) {
-        Ok(()) => "已写入 Windows 凭据管理器".into(),
-        Err(e) => format!(
-            "写入凭据失败 · {}，请在 Windows 提示时输入",
-            redact_credential_error(e, Some(&password))
-        ),
-    }
+        })
 }
 
 pub trait RdpChild {
@@ -450,16 +437,84 @@ impl RuShellApp {
         }
     }
 
-    pub fn connect_rdp(&mut self, session: SessionConfig, replace: Option<u64>) {
-        self.connect_rdp_with(session, replace, false);
+    pub fn request_rdp_connection(&mut self, session: SessionConfig, replace: Option<u64>) {
+        let password = if auto_login(&session) {
+            match saved_password(&session, self.secrets.as_ref()) {
+                Ok(value) => value.map(Zeroizing::new),
+                Err(e) => {
+                    self.notify(e);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.request_rdp_with_password(session, replace, password);
+    }
+
+    pub fn request_rdp_with_password(
+        &mut self,
+        mut session: SessionConfig,
+        replace: Option<u64>,
+        password: Option<Zeroizing<String>>,
+    ) {
+        session.host = single_line(&session.host);
+        session.user_name = single_line(&session.user_name);
+        if let Err(e) = valid_endpoint(&session) {
+            self.notify(e);
+            return;
+        }
+        let password = password.filter(|v| auto_login(&session) && !v.is_empty());
+        if session.drivestoredirect || password.is_some() {
+            self.pending_rdp = Some(PendingRdp {
+                session,
+                replace,
+                password,
+                preview: false,
+            });
+        } else {
+            self.connect_rdp_with(session, replace, false, true);
+        }
+    }
+
+    pub fn approve_rdp(&mut self, allow_persist: bool) {
+        if let Some(pending) = self.pending_rdp.take() {
+            if pending.preview {
+                self.notify("授权演示结束，未启动远程桌面");
+                return;
+            }
+            self.launch_rdp(pending, false, allow_persist);
+        }
     }
 
     pub(crate) fn connect_rdp_with(
         &mut self,
-        mut session: SessionConfig,
+        session: SessionConfig,
         replace: Option<u64>,
         demo: bool,
+        allow_persist: bool,
     ) {
+        self.launch_rdp(
+            PendingRdp {
+                session,
+                replace,
+                password: None,
+                preview: false,
+            },
+            demo,
+            allow_persist,
+        );
+    }
+
+    // Keep the approved password bound to this request. Never re-read it after consent.
+    fn launch_rdp(&mut self, pending: PendingRdp, demo: bool, allow_persist: bool) {
+        let PendingRdp {
+            mut session,
+            replace,
+            password,
+            ..
+        } = pending;
+        let password = password.filter(|_| allow_persist && !demo && auto_login(&session));
         session.host = single_line(&session.host);
         session.user_name = single_line(&session.user_name);
         if let Err(e) = valid_endpoint(&session) {
@@ -484,13 +539,38 @@ impl RuShellApp {
             launched_at: None,
             wait_error: false,
         };
-        let launch = write_rdp_file(&self.paths.root, &rdp.session)
+        let mut launch_settings = rdp.session.clone();
+        if password.is_none() {
+            // A one-time connection must ask for input even if Windows already has TERMSRV.
+            launch_settings
+                .extra
+                .insert(AUTO_LOGIN.into(), false.into());
+        }
+        let launch = write_rdp_file(&self.paths.root, &launch_settings)
             .map_err(|e| format!("无法保存 .rdp 文件 · {e}"))
             .and_then(|path| {
                 rdp.credential_note = if demo {
                     "演示模式：未写入系统凭据".into()
+                } else if let Some(password) = password.as_ref() {
+                    match store_credentials(&rdp.session, password, self.credential_store.as_mut())
+                    {
+                        Ok(()) => "已写入 Windows 凭据管理器".into(),
+                        Err(note) => {
+                            // A stale same-name credential may still exist after a failed write.
+                            launch_settings
+                                .extra
+                                .insert(AUTO_LOGIN.into(), false.into());
+                            write_rdp_file(&self.paths.root, &launch_settings)
+                                .map_err(|e| format!("无法要求 Windows 重新输入凭据 · {e}"))?;
+                            note
+                        }
+                    }
+                } else if rdp.session.is_legacy_encrypted_password() {
+                    "旧密文不可用，将由 Windows 提示输入".into()
+                } else if !allow_persist {
+                    "仅本次连接，未写入 Windows 凭据".into()
                 } else {
-                    store_credentials(&rdp.session, self.credential_store.as_mut())
+                    "未保存 Windows 凭据，将由 Windows 提示输入".into()
                 };
                 if demo {
                     DemoRdpLauncher.launch(&path)

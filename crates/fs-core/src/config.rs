@@ -6,6 +6,28 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub const HOST_KEY_ASK: &str = "ask";
+pub const HOST_KEY_STRICT: &str = "strict";
+pub const HOST_KEY_ACCEPT_NEW: &str = "accept_new";
+pub const TRANSFER_RENAME: &str = "rename";
+pub const TRANSFER_ASK: &str = "ask";
+pub const TRANSFER_OVERWRITE: &str = "overwrite";
+
+pub fn normalize_host_key_policy(value: &str) -> &'static str {
+    match value {
+        HOST_KEY_STRICT => HOST_KEY_STRICT,
+        HOST_KEY_ACCEPT_NEW => HOST_KEY_ACCEPT_NEW,
+        _ => HOST_KEY_ASK,
+    }
+}
+pub fn normalize_transfer_conflict_policy(value: &str) -> &'static str {
+    match value {
+        TRANSFER_ASK => TRANSFER_ASK,
+        TRANSFER_OVERWRITE => TRANSFER_OVERWRITE,
+        _ => TRANSFER_RENAME,
+    }
+}
+
 static ATOMIC_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn empty_vec<T>() -> Vec<T> {
@@ -230,6 +252,10 @@ pub struct AppConfig {
     #[serde(default = "empty_vec")]
     pub cmd_history: Vec<String>,
     #[serde(default = "default_true")]
+    pub save_command_history: bool,
+    pub host_key_policy: String,
+    pub transfer_conflict_policy: String,
+    #[serde(default = "default_true")]
     pub bg_img_enable: bool,
     #[serde(default = "default_quick_commands")]
     pub quick_commands: Vec<QuickCommandGroup>,
@@ -302,6 +328,9 @@ impl Default for AppConfig {
             send_command_to_1: 0,
             font_size: 12.0,
             cmd_history: Vec::new(),
+            save_command_history: true,
+            host_key_policy: HOST_KEY_ASK.into(),
+            transfer_conflict_policy: TRANSFER_RENAME.into(),
             bg_img_enable: true,
             quick_commands: vec![QuickCommandGroup::default()],
             theme: default_theme(),
@@ -371,7 +400,15 @@ fn parse_config(text: &str) -> Result<AppConfig, String> {
             accepted.insert(key.clone(), value.clone());
         }
     }
-    serde_json::from_value::<AppConfig>(Value::Object(accepted)).map_err(|e| e.to_string())
+    let mut config =
+        serde_json::from_value::<AppConfig>(Value::Object(accepted)).map_err(|e| e.to_string())?;
+    config.host_key_policy = normalize_host_key_policy(&config.host_key_policy).into();
+    config.transfer_conflict_policy =
+        normalize_transfer_conflict_policy(&config.transfer_conflict_policy).into();
+    if !config.save_command_history {
+        config.cmd_history.clear();
+    }
+    Ok(config)
 }
 
 fn sanitize_object<T>(value: &Value) -> Option<Value>

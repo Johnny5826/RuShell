@@ -163,7 +163,7 @@ impl RuShellApp {
     pub fn demo_view(&mut self, view: &str) -> Result<(), String> {
         if matches!(
             view,
-            "quick" | "quick-new" | "sessions" | "editor" | "password"
+            "quick" | "quick-new" | "quick-rdp" | "sessions" | "editor" | "password"
         ) && self.store.sessions().is_empty()
             && self.store.folders().is_empty()
         {
@@ -197,12 +197,17 @@ impl RuShellApp {
         }
         let sample = SessionConfig::new("root", "应用服务器", "192.168.10.8", 22, "deploy");
         match view {
-            "quick" | "quick-new" => {
+            "quick" | "quick-new" | "quick-rdp" => {
                 if !self.quick_open() {
                     self.select_tab(self.tab_count());
                 }
-                if view == "quick-new" {
+                if view != "quick" {
                     self.open_quick_dialog();
+                    if view == "quick-rdp" {
+                        if let Some(f) = self.form_mut(false) {
+                            f.switch_type(fs_core::CONNECTION_RDP);
+                        }
+                    }
                 }
             }
             "sessions" => {
@@ -215,6 +220,53 @@ impl RuShellApp {
             }
             "password" => self.password = Some((sample, String::new(), false, None)),
             "settings" => self.settings = true,
+            "host-key" => self
+                .pending_host_keys
+                .push_back(crate::connection::HostKeyPrompt {
+                    tab_id: 0,
+                    host: "server.example.test".into(),
+                    port: 22,
+                    key_type: "ssh-ed25519".into(),
+                    fingerprint: "SHA256:f2V1XQ0AnqT4WJ3nAh6pQ9Bt3wXCkP6VG0nYwD2kJ4E".into(),
+                    remember: true,
+                }),
+            "quick-param" => self.run_quick_command("grep -F -- '{input}' /var/log/app.log"),
+            "rdp-consent" => {
+                let mut session =
+                    SessionConfig::new_rdp("root", "演示工作站", "192.0.2.30", "Administrator");
+                session.drivestoredirect = true;
+                session
+                    .extra
+                    .insert(crate::rdp::AUTO_LOGIN.into(), true.into());
+                self.pending_rdp = Some(crate::rdp::PendingRdp {
+                    session,
+                    replace: None,
+                    password: Some(Default::default()),
+                    preview: true,
+                });
+            }
+            "data-security" => {
+                self.settings = true;
+                self.show_inventory();
+            }
+            "known-hosts" => {
+                self.settings = true;
+                self.known_hosts = Some(Ok(["server.example.test", "build.example.test"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, host)| fs_ssh::KnownHostEntry {
+                        host: host.into(),
+                        port: if i == 0 { 22 } else { 2222 },
+                        key_type: "ssh-ed25519".into(),
+                        fingerprint: if i == 0 {
+                            "SHA256:f2V1XQ0AnqT4WJ3nAh6pQ9Bt3wXCkP6VG0nYwD2kJ4E"
+                        } else {
+                            "SHA256:7aYnmHZI49vJtnQgmGKPm91QJ7GDrR68Q0FwA4aFm9U"
+                        }
+                        .into(),
+                    })
+                    .collect()));
+            }
             "data-dir" => {
                 self.settings = true;
                 self.data_dir_dialog = Some(crate::data_dir::DataDirDialog {

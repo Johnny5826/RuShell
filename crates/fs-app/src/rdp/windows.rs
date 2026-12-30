@@ -46,9 +46,9 @@ fn wide(text: &str) -> Result<Vec<u16>, String> {
     Ok(text.encode_utf16().chain([0]).collect())
 }
 
-fn password_blob(password: &str) -> Result<Vec<u16>, String> {
+fn password_blob(password: &str) -> Result<zeroize::Zeroizing<Vec<u16>>, String> {
     // WinCred expects a byte count excluding the UTF-16 terminator.
-    let words: Vec<_> = password.encode_utf16().collect();
+    let words = zeroize::Zeroizing::new(password.encode_utf16().collect::<Vec<_>>());
     if words.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE / size_of::<u16>() {
         return Err("密码超过 Windows 凭据长度限制".into());
     }
@@ -116,7 +116,7 @@ fn wincred_layout_and_utf16_without_system_writes() {
     }
     assert_eq!(wide("示例").unwrap(), [0x793a, 0x4f8b, 0]);
     assert!(wide("de\0mo").is_err());
-    assert_eq!(password_blob("示例").unwrap(), [0x793a, 0x4f8b]);
+    assert_eq!(password_blob("示例").unwrap().as_slice(), [0x793a, 0x4f8b]);
     assert!(password_blob(&"a".repeat(1280)).is_ok());
     assert!(password_blob(&"a".repeat(1281)).is_err());
 }

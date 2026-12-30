@@ -15,7 +15,7 @@ pub use metrics::{
     format_bytes, parse_probe, CpuTimes, DiskUsage, MemInfo, NetCounters, ProbeSnapshot,
     PROBE_COMMAND,
 };
-pub use paths::{read_data_location, write_data_location, AppPaths};
+pub use paths::{read_data_location, write_data_location, AppPaths, DATA_MARKER};
 pub use session::{
     FolderConfig, SessionConfig, AUTH_PASSWORD, AUTH_PUBLICKEY, CONNECTION_RDP, CONNECTION_SSH,
     ROOT_PARENT,
@@ -110,7 +110,7 @@ mod tests {
         assert_eq!(rdp.addr(), "demo@192.0.2.11:3389");
         assert_eq!((rdp.width, rdp.height), (1920, 1080));
         assert_eq!(rdp.authentication_type, AUTH_PASSWORD);
-        assert!(rdp.is_rdp() && rdp.drivestoredirect);
+        assert!(rdp.is_rdp() && !rdp.drivestoredirect);
         assert!(!rdp.custom_size && !rdp.fullscreen && !rdp.accelerate);
         assert_eq!(rdp.parent_id, ROOT_PARENT);
         for ssh in [
@@ -306,6 +306,32 @@ mod tests {
     }
 
     #[test]
+    fn security_preferences_load_tolerantly_and_round_trip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for source in [
+            json!({}),
+            json!({"host_key_policy":"unknown","transfer_conflict_policy":"replace","save_command_history":"bad"}),
+        ] {
+            fs::write(&path, source.to_string()).unwrap();
+            let config = load_config(&path);
+            assert!(config.save_command_history);
+            assert_eq!(config.host_key_policy, "ask");
+            assert_eq!(config.transfer_conflict_policy, "rename");
+        }
+        for (host, transfer) in [("strict", "ask"), ("accept_new", "overwrite")] {
+            let config = AppConfig {
+                host_key_policy: host.into(),
+                transfer_conflict_policy: transfer.into(),
+                save_command_history: false,
+                ..Default::default()
+            };
+            save_config(&path, &config).unwrap();
+            assert_eq!(load_config(&path), config);
+        }
+    }
+
+    #[test]
     fn color_and_theme_boundaries() {
         assert!(Rgb::from_hex("€abcde").is_none());
         assert!(Rgb::from_hex("").is_none());
@@ -380,6 +406,12 @@ mod tests {
         let root = dir.path().join("client data");
         let paths = AppPaths::resolve(Some(&root));
         paths.ensure_dirs().unwrap();
+        let marker = root.join(DATA_MARKER);
+        assert_eq!(fs::read(&marker).unwrap(), b"RuShell data directory\n");
+        assert!(root.join("secrets").is_dir());
+        fs::write(&marker, "keep").unwrap();
+        paths.ensure_dirs().unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
         assert_eq!(paths.root, root);
         assert_eq!(paths.conn_dir, root.join("conn"));
         assert!(paths.conn_dir.is_dir());

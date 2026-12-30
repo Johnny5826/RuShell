@@ -27,6 +27,7 @@ pub enum Field {
     Folder,
     QuickName,
     QuickText,
+    Parameter,
 }
 
 struct BoundInput {
@@ -118,7 +119,10 @@ impl Fields {
         self.visible.push(key);
         self.values.insert(key, value.to_owned());
         let bound = self.inputs.entry(key).or_insert_with(|| {
-            let masked = matches!(field, Field::Password | Field::Passphrase | Field::Prompt);
+            let masked = matches!(
+                field,
+                Field::Password | Field::Passphrase | Field::Prompt | Field::Parameter
+            );
             let input = cx.new(|cx| TextInput::new(hint, value, masked, cx));
             let sub = cx.subscribe(&input, move |view, _, event: &TextInputEvent, cx| {
                 if view.model.modal() != key.0 {
@@ -133,7 +137,7 @@ impl Fields {
                     }
                     TextInputEvent::Submit(_) => {
                         if key.0 {
-                            if view.picker.is_none() {
+                            if view.picker.is_none() && !view.model.explicit_consent_required() {
                                 view.submit_form(cx);
                             }
                         } else if field == Field::Command {
@@ -177,6 +181,7 @@ impl RuShellApp {
         let dest = match field {
             Field::Search => &mut self.search,
             Field::Command => &mut self.tabs[self.active].command,
+            Field::Parameter => &mut *self.quick_input.as_mut().unwrap().1,
             Field::Prompt => &mut self.password.as_mut().unwrap().1,
             Field::Folder => &mut self.folder.as_mut().unwrap().name,
             Field::QuickName => &mut self.command_editor.as_mut().unwrap().2.name,
@@ -205,6 +210,12 @@ impl RuShellApp {
                 }
             }
         };
+        if matches!(
+            field,
+            Field::Passphrase | Field::Prompt | Field::Parameter | Field::Password
+        ) {
+            zeroize::Zeroize::zeroize(dest);
+        }
         text.clone_into(dest);
     }
 }
@@ -349,6 +360,13 @@ impl AppView {
                 } else {
                     "旧密文需重新输入密码"
                 }
+            } else if s
+                .extra
+                .get(crate::credentials::PASSWORD_STORED)
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                "已安全保存，留空保持不变"
             } else if !s.password.is_empty() {
                 "已保存，留空保持不变"
             } else if rdp {
@@ -359,6 +377,49 @@ impl AppView {
             body = body.child(form_row(
                 "密码",
                 self.fields.input(Field::Password, &f.password, hint, cx),
+            ));
+        }
+        let stored = if key && !rdp {
+            crate::credentials::PASSPHRASE_STORED
+        } else {
+            crate::credentials::PASSWORD_STORED
+        };
+        let stored_securely = s
+            .extra
+            .get(stored)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if edit && (stored_securely || (!key && !s.password.is_empty())) {
+            body = body.child(form_row(
+                "",
+                col()
+                    .when(stored_securely, |d| {
+                        d.child(muted("已安全保存（Windows DPAPI / macOS 钥匙串）"))
+                    })
+                    .child(
+                        check(
+                            "clear-saved",
+                            if key {
+                                "清除已保存私钥口令"
+                            } else {
+                                "清除已保存密码"
+                            },
+                            if key {
+                                f.clear_passphrase
+                            } else {
+                                f.clear_password
+                            },
+                        )
+                        .on_click(act(cx, move |v| {
+                            if let Some(f) = v.model.editor.as_mut() {
+                                if key {
+                                    f.clear_passphrase = !f.clear_passphrase;
+                                } else {
+                                    f.clear_password = !f.clear_password;
+                                }
+                            }
+                        })),
+                    ),
             ));
         }
         if rdp {
@@ -443,6 +504,11 @@ impl AppView {
                         }
                     })),
                 ));
+            if s.drivestoredirect || f.rdp_auto_login {
+                body = body.child(div().text_color(P::warning()).child(
+                    "重定向会开放本地磁盘。自动登录可持久保存 Windows 凭据，连接前需授权。",
+                ));
+            }
         } else if edit {
             body = body.child(form_row(
                 "终端编码",

@@ -71,6 +71,13 @@ impl TermEncoding {
             Self::Latin1 => None,
         }
     }
+
+    fn decoder(self) -> Option<encoding_rs::Decoder> {
+        match self {
+            Self::Utf8 => Some(encoding_rs::UTF_8.new_decoder_without_bom_handling()),
+            _ => self.encoding().map(|e| e.new_decoder()),
+        }
+    }
 }
 
 /// A cell foreground or background color.
@@ -191,9 +198,7 @@ pub struct Terminal {
     encoding: TermEncoding,
     decoder: Option<encoding_rs::Decoder>,
     title: String,
-    observed_vt_title: String,
     view_offset: usize,
-    bell_count: usize,
 }
 
 impl Terminal {
@@ -211,12 +216,10 @@ impl Terminal {
             #[cfg(test)]
             size_changes: 0,
             scrollback_capacity: scrollback,
-            decoder: encoding.encoding().map(|encoding| encoding.new_decoder()),
+            decoder: encoding.decoder(),
             encoding,
             title: "Terminal".to_owned(),
-            observed_vt_title: String::new(),
             view_offset: 0,
-            bell_count: 0,
         }
     }
 
@@ -237,30 +240,38 @@ impl Terminal {
             .screen()
             .audible_bell_count()
             .saturating_add(self.parser.screen().visual_bell_count());
-        let old_vt_title = self.observed_vt_title.clone();
 
-        if self.encoding == TermEncoding::Latin1 {
-            let text: String = bytes.iter().map(|byte| char::from(*byte)).collect();
-            self.margin.process(&mut self.parser, text.as_bytes());
-        } else if let Some(decoder) = self.decoder.as_mut() {
-            let mut text = String::with_capacity(bytes.len().saturating_mul(4).max(4));
-            let (_, _, _) = decoder.decode_to_string(bytes, &mut text, false);
-            self.margin.process(&mut self.parser, text.as_bytes());
+        // Bound conversion scratch space even for a single very large read.
+        // Drain OutputFull, including replacement characters for invalid input.
+        let mut text = String::with_capacity(bytes.len().clamp(8, 8192));
+        if let Some(decoder) = self.decoder.as_mut() {
+            let mut rest = bytes;
+            loop {
+                text.clear();
+                let (status, read, _) = decoder.decode_to_string(rest, &mut text, false);
+                self.margin.process(&mut self.parser, &text);
+                if status == encoding_rs::CoderResult::InputEmpty {
+                    break;
+                }
+                rest = &rest[read..];
+            }
         } else {
-            self.margin.process(&mut self.parser, bytes);
+            for chunk in bytes.chunks(4096) {
+                text.clear();
+                text.extend(chunk.iter().copied().map(char::from));
+                self.margin.process(&mut self.parser, &text);
+            }
         }
 
         let screen = self.parser.screen();
         let after_bell = screen
             .audible_bell_count()
             .saturating_add(screen.visual_bell_count());
-        self.bell_count = after_bell;
-        let current_vt_title = screen.title().to_owned();
-        let title_changed = current_vt_title != old_vt_title;
-        if title_changed {
-            self.title = current_vt_title.clone();
-            self.observed_vt_title = current_vt_title;
-        }
+        let title_changed = self.margin.take_title().is_some_and(|title| {
+            let changed = self.title != title;
+            self.title = title;
+            changed
+        });
         if let Some(previous) = previous_history {
             let scrolled = self.parser.screen().scrollback().saturating_sub(1);
             self.parser.set_scrollback(0);
@@ -430,14 +441,9 @@ impl Terminal {
         self.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback_capacity);
         self.margin = margin::Margin::default();
         self.expanded_rows = self.rows;
-        self.decoder = self
-            .encoding
-            .encoding()
-            .map(|encoding| encoding.new_decoder());
+        self.decoder = self.encoding.decoder();
         self.title = "Terminal".to_owned();
-        self.observed_vt_title.clear();
         self.view_offset = 0;
-        self.bell_count = 0;
     }
 
     /// Encodes a key event according to the xterm-256color conventions.
@@ -772,6 +778,130 @@ mod tests {
         let out = terminal.feed(b"\x1b]0;Demo\x07\x07");
         assert!(out.bell && out.title_changed);
         assert_eq!(terminal.title(), "Demo");
+    }
+
+    #[test]
+    fn osc_titles_are_truncated_on_scalar_boundaries_and_reset() {
+        let mut term = Terminal::new(20, 3, 50, TermEncoding::Utf8);
+        for (op, symbol, end) in [
+            ("0", "a", "\x07"),
+            ("2", "界", "\x1b\\"),
+            ("2", "🦀", "\x07"),
+        ] {
+            let data = format!("\x1b]{op};{}{end}", symbol.repeat(9000));
+            for chunk in data.as_bytes().chunks(17) {
+                term.feed(chunk);
+            }
+            assert_eq!(term.title(), symbol.repeat(1024));
+            assert!(term.title().len() <= 4096);
+            assert_eq!(term.snapshot().title, term.title());
+            assert!(!term.feed(data.as_bytes()).title_changed);
+        }
+        term.feed(b"\x1b]2;a;b\x1b");
+        assert_eq!(term.title().chars().count(), 1024);
+        assert!(term.feed(b"\\").title_changed);
+        assert_eq!(term.title(), "a;b");
+        term.feed(b"\x1b]2;cancelled\x18");
+        assert_eq!(term.title(), "a;b");
+        term.feed(b"\x1bc");
+        assert_eq!(term.title(), "Terminal");
+    }
+
+    #[test]
+    fn osc_52_and_other_unsupported_strings_have_no_side_effects() {
+        let mut term = Terminal::new(20, 3, 50, TermEncoding::Utf8);
+        term.feed(b"\x1b]0;kept\x07left");
+        for bytes in [
+            b"\x1b]52;c;dGVzdA==\x07".as_slice(),
+            b"\x1b]52;c;?\x1b\\",
+            b"\x1b]8;;https://example.invalid\x07",
+            b"\x1bPqpayload\x1b\\",
+            b"\x1b_hidden\x1b\\",
+        ] {
+            for &byte in bytes {
+                assert_eq!(term.feed(&[byte]), FeedOutcome::default());
+            }
+        }
+        term.feed(b"right");
+        assert_eq!(term.title(), "kept");
+        assert_eq!(term.contents(usize::MAX), "leftright");
+    }
+
+    #[test]
+    fn overlong_unfinished_strings_do_not_grow_or_break_resize_and_history() {
+        for (prefix, byte, suffix) in [
+            ("\x1b]52;c;", b'A', "\x07"),
+            ("\x1bPq", b'x', "\x1b\\"),
+            ("\x1b[", b'9', "@"),
+            ("\x1b[", b';', "m"),
+            ("\x1b]", b'0', "\x1b\\"),
+        ] {
+            let mut term = numbered_terminal(12, 3, 30, 42);
+            term.feed(prefix.as_bytes());
+            let block = vec![byte; 8192];
+            for _ in 0..128 {
+                term.feed(&block);
+                assert!(term.margin.pending_bytes() <= 4098);
+            }
+            term.scroll_lines(isize::MAX);
+            assert_eq!(term.snapshot().scrollback_len, 30);
+            term.resize(9, 2);
+            term.scroll_to_bottom();
+            assert_eq!(term.title(), "Terminal");
+            term.feed(suffix.as_bytes());
+            assert_eq!(term.margin.pending_bytes(), 0);
+            term.feed(b"\r\nrecovered");
+            assert!(term.contents(usize::MAX).ends_with("recovered"));
+        }
+    }
+
+    #[test]
+    fn huge_counts_and_bell_flood_still_allow_following_output() {
+        let mut term = Terminal::new(12, 2, 8, TermEncoding::Utf8);
+        let bells = vec![7; 256 * 1024];
+        let outcome = term.feed(&bells);
+        assert!(outcome.bell && !outcome.title_changed);
+        assert!(!term.feed(b"\x1b[999999999@\x1b[65535L\x1b[65535T").bell);
+        term.feed(b"\x1b[1;1Hok");
+        assert_eq!(term.contents(0), "ok");
+        assert_eq!(term.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn malformed_utf8_and_gbk_are_incremental_and_do_not_swallow_controls() {
+        for encoding in [TermEncoding::Utf8, TermEncoding::Gbk] {
+            let mut term = Terminal::new(14, 3, 12, encoding);
+            let mut data = [0xff, 0xc0, 0x81, 0x30, 0xe0, 0x80, 0xfe, 0x7f].repeat(8192);
+            data.extend_from_slice(b"\xe2\x1b]2;after\x07\r\nok");
+            term.feed(&data);
+            assert_eq!(term.title(), "after");
+            assert!(term.contents(usize::MAX).ends_with("ok"));
+            let mut split = Terminal::new(14, 3, 12, encoding);
+            for part in data.chunks(7) {
+                split.feed(part);
+            }
+            assert_eq!(term.snapshot(), split.snapshot());
+            assert_eq!(term.contents(12), split.contents(12));
+            assert_eq!(term.scrollback_len(), 12);
+        }
+    }
+
+    #[test]
+    fn five_thousand_history_rows_survive_extreme_offsets_and_exports() {
+        let mut term = numbered_terminal(10, 3, 5000, 6103);
+        term.scroll_lines(isize::MAX);
+        term.scroll_lines(isize::MAX);
+        let top = term.snapshot();
+        assert_eq!((top.scrollback_offset, top.scrollback_len), (5000, 5000));
+        assert_eq!(cells_to_text(&top.cells[0]), "line1100");
+        let all = term.contents(usize::MAX);
+        assert_eq!(all.lines().count(), 5003);
+        assert!(all.starts_with("line1100\n"));
+        assert!(all.ends_with("line6102"));
+        assert_eq!(term.snapshot(), top);
+        term.scroll_lines(isize::MIN);
+        assert_eq!(term.snapshot().scrollback_offset, 0);
+        assert_eq!(term.contents(0), "line6100\nline6101\nline6102");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::{
     connection::{Client, Events},
-    BackendEvent as Event, ExecOutput,
+    shell_buffer::ShellBuffer,
+    BackendEvent as Event, ExecOutput, SHELL_BUFFER_LIMIT_BYTES,
 };
 use russh::{client, Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use std::time::Duration;
@@ -22,13 +23,19 @@ pub(crate) enum ShellInput {
 pub(crate) async fn wait_success(
     channel: &mut SessionChannel,
     request: &str,
-) -> Result<Vec<u8>, String> {
-    let mut early = Vec::new();
+    mut early: Option<&mut Vec<u8>>,
+) -> Result<(), String> {
     loop {
         match channel.wait().await {
-            Some(ChannelMsg::Success) => return Ok(early),
+            Some(ChannelMsg::Success) => return Ok(()),
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                early.extend_from_slice(&data)
+                if let Some(early) = early.as_mut() {
+                    // The caller cannot consume output until ShellOpened.
+                    if data.len() > SHELL_BUFFER_LIMIT_BYTES - early.len() {
+                        return Err("Shell 确认前输出超过缓冲上限".into());
+                    }
+                    early.extend_from_slice(&data);
+                }
             }
             Some(ChannelMsg::Failure) => return Err(format!("服务器拒绝 {request} 请求")),
             Some(
@@ -53,18 +60,20 @@ async fn open_shell(
         .request_pty(true, term, cols.into(), rows.into(), 0, 0, &[])
         .await
         .map_err(|e| format!("申请 SSH 终端失败: {e}"))?;
-    let mut early = wait_success(channel, "PTY").await?;
+    let mut early = Vec::new();
+    wait_success(channel, "PTY", Some(&mut early)).await?;
     channel
         .request_shell(true)
         .await
         .map_err(|e| format!("请求 Shell 失败: {e}"))?;
-    early.extend(wait_success(channel, "Shell").await?);
+    wait_success(channel, "Shell", Some(&mut early)).await?;
     Ok(early)
 }
 
 pub(crate) async fn shell(
     client: Client,
-    events: Events,
+    events: &Events,
+    output: &ShellBuffer,
     mut input: mpsc::UnboundedReceiver<ShellInput>,
     cols: u16,
     rows: u16,
@@ -85,14 +94,13 @@ pub(crate) async fn shell(
         }
     };
     let _ = events.send(Event::ShellOpened);
-    if !early.is_empty() {
-        let _ = events.send(Event::ShellData(early));
-    }
+    output.push(&early).await;
+    drop(early);
 
     let (mut read, write) = channel.split();
     // A write blocked on the SSH window must not suspend the receive loop.
     let result = tokio::select! {
-        reason = read_shell(&mut read, &events) => Ok(reason),
+        reason = read_shell(&mut read, output) => Ok(reason),
         write_result = write_shell(&write, &mut input) => write_result.map(|_| None)
             .map_err(|e| format!("Shell 写入失败: {e}")),
     };
@@ -100,35 +108,42 @@ pub(crate) async fn shell(
     result
 }
 
-async fn read_shell(channel: &mut ChannelReadHalf, events: &Events) -> Option<String> {
-    let mut drain_until = None;
+async fn read_shell(channel: &mut ChannelReadHalf, output: &ShellBuffer) -> Option<String> {
+    let mut reason = None;
+    let mut eof = false;
     loop {
-        let message = match drain_until {
-            None => channel.wait().await,
-            Some(end) => timeout_at(end, channel.wait()).await.unwrap_or(None),
+        // ChannelReadHalf::wait returns SSH window credit, so stop polling
+        // this channel while the UI queue is full. Other channels stay live.
+        output.wait_for_space().await;
+        // A peer can report exit before sending the final data and EOF.
+        // Do not count time spent waiting for the UI against the drain wait.
+        let message = if eof || reason.is_some() {
+            timeout(EXIT_DRAIN, channel.wait()).await.unwrap_or(None)
+        } else {
+            channel.wait().await
         };
         let Some(message) = message else {
             break;
         };
         match message {
             ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                if events.send(Event::ShellData(data.to_vec())).is_err() {
-                    break;
-                }
+                output.push(&data).await;
             }
             ChannelMsg::ExitStatus { exit_status } => {
-                return Some(format!("Shell 退出码 {exit_status}"))
+                reason = Some(format!("Shell 退出码 {exit_status}"));
             }
             ChannelMsg::ExitSignal { signal_name, .. } => {
-                return Some(format!("Shell 收到信号 {signal_name:?}"))
+                reason = Some(format!("Shell 收到信号 {signal_name:?}"));
             }
-            ChannelMsg::Eof | ChannelMsg::Close => {
-                drain_until.get_or_insert_with(|| Instant::now() + EXIT_DRAIN);
-            }
+            ChannelMsg::Eof => eof = true,
+            ChannelMsg::Close => break,
             _ => {}
         }
+        if eof && reason.is_some() {
+            break;
+        }
     }
-    None
+    reason
 }
 
 async fn write_shell(

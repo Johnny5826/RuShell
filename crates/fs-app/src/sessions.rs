@@ -1,10 +1,14 @@
 use crate::{
     app::{Confirm, RuShellApp},
-    credentials::{duplicate, Form},
+    credentials::{migrate_legacy_credentials, save_form_credentials, Form},
 };
 use fs_core::{FolderConfig, QuickCommand, SessionConfig, SessionStore, AUTH_PASSWORD};
 
 use std::collections::HashSet;
+
+pub fn substitute_quick_command(template: &str, value: &str) -> String {
+    template.replace("{input}", value)
+}
 
 pub fn folder_path<'a>(store: &'a SessionStore, mut parent: &'a str) -> String {
     let mut path = vec![];
@@ -128,9 +132,14 @@ fn tree(store: &SessionStore, expanded: &HashSet<String>, search: &str) -> Vec<E
 impl RuShellApp {
     pub fn reload(&mut self) {
         match SessionStore::load(&self.paths.conn_dir) {
-            Ok(store) => {
+            Ok(mut store) => {
                 if !store.warnings.is_empty() {
                     self.notify(format!("{} 个文件读取失败", store.warnings.len()));
+                }
+                if let Some(error) =
+                    migrate_legacy_credentials(&mut store, self.secrets.as_ref()).first()
+                {
+                    self.notify(error.clone());
                 }
                 self.store = store;
             }
@@ -163,17 +172,30 @@ impl RuShellApp {
             }
             Operation::Duplicate(id) => {
                 if let Some(s) = self.store.find_session(&id).cloned() {
-                    let copy = duplicate(s);
-                    let selected = copy.id.clone();
-                    if let Err(e) = self.store.upsert_session(copy) {
-                        self.notify(e)
-                    } else {
-                        self.selected = selected;
-                        self.notify("已复制会话");
+                    match self.duplicate_session(s) {
+                        Err(e) => self.notify(format!("复制会话失败 · {e}")),
+                        Ok(copy) => {
+                            self.selected = copy.id;
+                            self.notify("已复制会话");
+                        }
                     }
                 }
             }
             Operation::Delete(id) => self.confirm = Some(Confirm::Session(id)),
+        }
+    }
+    pub fn run_quick_command(&mut self, template: &str) {
+        if template.contains("{input}") {
+            self.quick_input = Some((template.into(), zeroize::Zeroizing::new(String::new())));
+        } else {
+            self.send_command(template, false, true);
+        }
+    }
+
+    pub fn submit_quick_input(&mut self) {
+        if let Some((template, value)) = self.quick_input.take() {
+            let command = zeroize::Zeroizing::new(substitute_quick_command(&template, &value));
+            self.dispatch_command(&command, false, true, false);
         }
     }
     pub fn submit_quick(&mut self) {
@@ -190,19 +212,31 @@ impl RuShellApp {
                 return;
             }
         };
-        if !s.is_rdp() && s.authentication_type == AUTH_PASSWORD && s.password.is_empty() {
+        if !s.is_rdp() && s.authentication_type == AUTH_PASSWORD && form.password.is_empty() {
             form.error = "请输入密码".into();
             self.password = Some((s, String::new(), form.remember, None));
             return;
         }
         if form.remember {
-            if let Err(e) = self.store.upsert_session(s.clone()) {
-                form.error = e;
-                return;
+            match save_form_credentials(&mut self.store, self.secrets.as_ref(), form, s) {
+                Ok(saved) => self.connect_session(saved, None),
+                Err(e) => form.error = e,
             }
+        } else if s.is_rdp() {
+            let password =
+                (!form.password.is_empty()).then(|| zeroize::Zeroizing::new(form.password.clone()));
+            self.request_rdp_with_password(s, None, password);
+        } else {
+            let auth = if s.authentication_type == AUTH_PASSWORD {
+                fs_ssh::SshAuth::Password(form.password.clone())
+            } else {
+                fs_ssh::SshAuth::PrivateKey {
+                    path: form.path.trim().into(),
+                    passphrase: (!form.passphrase.is_empty()).then(|| form.passphrase.clone()),
+                }
+            };
+            self.connect_ssh(s, None, auth, self.host_policy());
         }
-
-        self.connect_session(s, None);
     }
 }
 use crate::{forms::Field, view::AppView, widgets::*};
@@ -420,7 +454,7 @@ impl AppView {
                         )
                         .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
                             if e.click_count() == 2 {
-                                v.model.send_command(&cmd, false, true);
+                                v.model.run_quick_command(&cmd);
                                 cx.notify();
                             }
                         })),

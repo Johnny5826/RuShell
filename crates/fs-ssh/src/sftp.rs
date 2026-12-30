@@ -54,7 +54,7 @@ async fn open(client: &Client) -> Result<SftpSession, String> {
         .request_subsystem(true, "sftp")
         .await
         .map_err(|e| format!("请求 SFTP 子系统失败: {e}"))?;
-    if let Err(e) = wait_success(&mut channel, "SFTP").await {
+    if let Err(e) = wait_success(&mut channel, "SFTP", None).await {
         let _ = channel.close().await;
         return Err(e);
     }

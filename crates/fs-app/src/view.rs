@@ -15,6 +15,8 @@ pub enum Picker {
     Font,
     Background,
     Encoding,
+    HostPolicy,
+    TransferPolicy,
 }
 
 pub(crate) fn tab_index_after_ctrl_tab(
@@ -147,6 +149,12 @@ impl AppView {
             if key == "escape" {
                 self.cancel();
             } else if key == "enter" && self.focus.is_focused(w) {
+                if self.model.explicit_consent_required() {
+                    // A keystroke intended for the previous dialog must never grant consent.
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
                 if !self.model.settings || self.model.data_dir_dialog.is_some() {
                     self.submit(w, cx);
                 }
