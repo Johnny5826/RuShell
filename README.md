@@ -6,9 +6,25 @@ RuShell 是用 Rust 和 GPUI 0.3 构建的远程连接客户端。它在同一�
 
 ![RuShell 离线演示，左侧为主机监控，右侧为终端、文件管理和命令栏](docs/screenshots/demo.png)
 
-## 安装
+## 下载与安装
 
-Windows x64 用户双击 `RuShell-Setup-0.1.0.exe` 即可安装。打包脚本将主程序和资源文件合并为 `dist\RuShell-Setup-0.1.0.exe`。安装范围是当前 Windows 用户，无需管理员权限。此版本尚未签名，SmartScreen 可能提示未知发布者。
+在 [GitHub Releases](https://github.com/Johnny5826/RuShell/releases) 中找到 `v0.1.0`，按设备选择一个安装包，并下载同一版本的 `SHA256SUMS.txt`。完整文件名、校验方法和构建流程见[发布说明](docs/RELEASE.md)。
+
+| 系统 | 设备 | 安装包后缀 |
+| --- | --- | --- |
+| Windows | Intel / AMD 64 位 | `-x64.exe` |
+| Windows | Intel / AMD 32 位 | `-x86.exe` |
+| Windows | ARM64 | `-arm64.exe` |
+| macOS | Intel | `-macos-x64.dmg` |
+| macOS | Apple 芯片 | `-macos-arm64.dmg` |
+
+### macOS
+
+打开 DMG，将 `RuShell.app` 拖到“应用程序”。应用仅有 ad-hoc 签名，未经 Apple 公证。核对下载来源和 SHA-256 后，首次启动可右键点按应用并选择“打开”。如系统仍阻止启动，可在“系统设置 → 隐私与安全性”中选择“仍要打开”。
+
+### Windows
+
+双击下载的安装器，例如 `RuShell-Setup-0.1.0-x64.exe`。安装范围是当前 Windows 用户，无需管理员权限。安装器未签名，SmartScreen 可能提示未知发布者。请先确认来源并核对 SHA-256。
 
 1. 在[安装向导](docs/screenshots/installer.png)中确认目录，默认是 `%LOCALAPPDATA%\Programs\RuShell`。点击「选择路径」选择任意可写目录（也可直接输入路径）。
 2. 选择是否在桌面和开始菜单创建 `RuShell.lnk`，点击「开始安装」。主程序名为 `RuShell.exe`。覆盖安装前请先退出客户端。
@@ -18,7 +34,7 @@ Windows x64 用户双击 `RuShell-Setup-0.1.0.exe` 即可安装。打包脚本�
 
 **默认保留会话、配置和下载。** 只有选中「同时删除用户数据」或指定 `--purge-data` 才会清理默认目录 `%APPDATA%\rushell` 或当前 `RUSHELL_DATA_DIR` 指向的目录。删除不可撤销。卸载器不会跟随 `data-location.txt` 到其他文件夹。只在设置中选择或通过 `--data-dir` 指定的其他目录，以及目录外的下载，需手动清理。
 
-### 静默安装和卸载
+#### 静默安装和卸载
 
 | 参数 | 作用 |
 | --- | --- |
@@ -30,7 +46,7 @@ Windows x64 用户双击 `RuShell-Setup-0.1.0.exe` 即可安装。打包脚本�
 | `--purge-data` | 仅用于卸载，同时删除用户数据。 |
 | `--help`、`--version` | 显示帮助、版本并退出。 |
 
-在 PowerShell 中可用 `Start-Process` 等待 GUI 子系统的程序结束并读取退出码。以下两条命令分别演示默认目录的安装和卸载，按需单独运行。
+在 PowerShell 中可用 `Start-Process` 等待 GUI 子系统的程序结束并读取退出码。以下两条命令分别演示本地打包后的默认目录安装和卸载，按需单独运行。使用 Release 安装器时请换成下载文件的路径。
 
 ```powershell
 (Start-Process '.\dist\RuShell-Setup-0.1.0.exe' -ArgumentList '--silent --no-run' -PassThru -Wait).ExitCode

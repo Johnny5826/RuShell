@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VERSION: '0.1.0'
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            runner: windows-latest
+            target: i686-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build client
+        run: cargo build --release --locked -p fs-app --target ${{ matrix.target }}
+      - name: Embed client and assets in setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'target/${{ matrix.target }}/release'
+          $payload = New-Item -ItemType Directory -Path 'stage/payload-${{ matrix.arch }}' -Force
+          Copy-Item -LiteralPath "$bin/fs-app.exe" -Destination "$payload/RuShell.exe"
+          Copy-Item -LiteralPath assets -Destination $payload.FullName -Recurse
+          Copy-Item -LiteralPath README.md -Destination $payload.FullName
+          $env:FS_SETUP_PAYLOAD_DIR = $payload.FullName
+          cargo build --release --locked -p fs-setup --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          foreach ($exe in "$payload/RuShell.exe", "$bin/fs-setup.exe") {
+            $info = (Get-Item -LiteralPath $exe).VersionInfo
+            if ($info.ProductName -cne 'RuShell' -or $info.ProductVersion -ne $env:VERSION) {
+              throw "Unexpected product name or version in $exe"
+            }
+          }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath "$bin/fs-setup.exe" -Destination "dist/RuShell-Setup-$env:VERSION-${{ matrix.arch }}.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/RuShell-Setup-${{ env.VERSION }}-${{ matrix.arch }}.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Check Metal compiler for GPUI
+        run: |
+          if ! xcrun -sdk macosx metal -v; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal -v
+          fi
+      - name: Build client
+        run: cargo build --release --locked -p fs-app --target ${{ matrix.target }}
+      - name: Create and verify app and disk image
+        run: bash scripts/package_macos.sh ${{ matrix.target }} ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/RuShell-${{ env.VERSION }}-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows, macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Verify version and package set, then generate SHA-256 checksums
+        working-directory: release
+        shell: bash
+        run: |
+          test "$GITHUB_REF_NAME" = "v$VERSION"
+          expected=(RuShell-Setup-"$VERSION"-{x64,x86,arm64}.exe RuShell-"$VERSION"-macos-{x64,arm64}.dmg)
+          actual=(*)
+          test "${#actual[@]}" -eq "${#expected[@]}"
+          for package in "${expected[@]}"; do
+            test -s "$package" || { echo "Missing or empty package: $package"; exit 1; }
+          done
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ github.token }}
+          tag_name: ${{ github.ref_name }}
+          name: RuShell ${{ env.VERSION }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: release/*
+          body: |
+            ## Windows
+            - Intel / AMD 64 位 · `RuShell-Setup-${{ env.VERSION }}-x64.exe`
+            - Intel / AMD 32 位 · `RuShell-Setup-${{ env.VERSION }}-x86.exe`
+            - Windows on ARM · `RuShell-Setup-${{ env.VERSION }}-arm64.exe`
+
+            安装器未签名，SmartScreen 可能提示未知发布者。请核对来源和校验值后再运行。
+
+            ## macOS
+            - Intel · `RuShell-${{ env.VERSION }}-macos-x64.dmg`
+            - Apple 芯片 · `RuShell-${{ env.VERSION }}-macos-arm64.dmg`
+
+            打开磁盘映像，将 RuShell.app 拖入“应用程序”。应用仅有 ad-hoc 签名，未经 Apple 公证。
+            确认来源可信并校验后，可右键点按应用并选“打开”。如系统仍阻止启动，可在“系统设置 → 隐私与安全性”中选择“仍要打开”。
+
+            ## 校验
+            `SHA256SUMS.txt` 列出以上五个文件的 SHA-256。Windows 使用 `Get-FileHash 文件名 -Algorithm SHA256`，macOS 使用 `shasum -a 256 文件名`。
