@@ -1,0 +1,390 @@
+use crate::{
+    channels::{self, ShellInput},
+    host_key::Hosts,
+    sftp::{self, Operation},
+    BackendCommand as Command, BackendEvent as Event, SshAuth, SshParams,
+};
+use russh::{
+    client,
+    keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
+    Disconnect,
+};
+use std::{
+    net::{Shutdown, TcpStream},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, oneshot, watch},
+    task::{self, JoinSet},
+    time::timeout,
+};
+
+pub(crate) type Events = mpsc::UnboundedSender<Event>;
+pub(crate) type Client = Arc<client::Handle<Handler>>;
+
+enum TaskKind {
+    Shell(Result<Option<String>, String>),
+    Other,
+}
+
+struct ActiveShell {
+    id: task::Id,
+    input: mpsc::UnboundedSender<ShellInput>,
+}
+
+pub struct ConnectionHandle {
+    commands: mpsc::UnboundedSender<Command>,
+    events: mpsc::UnboundedReceiver<Event>,
+    stop: watch::Sender<bool>,
+}
+
+impl ConnectionHandle {
+    /// Enqueue without waiting for network I/O. Disconnect also interrupts login.
+    pub fn send(&self, cmd: Command) -> bool {
+        if *self.stop.borrow() {
+            return false;
+        }
+        match cmd {
+            Command::Disconnect => self.stop.send(true).is_ok(),
+            _ => self.commands.send(cmd).is_ok(),
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+
+    /// Events already queued (including Disconnected) can still be drained.
+    pub fn is_finished(&self) -> bool {
+        self.events.is_closed()
+    }
+}
+
+/// Start a connection on the shared runtime. Dropping the handle cancels the connection.
+pub fn connect(params: SshParams) -> ConnectionHandle {
+    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+    let (commands, incoming) = mpsc::unbounded_channel();
+    let (out, events) = mpsc::unbounded_channel();
+    let (stop, cancelled) = watch::channel(false);
+    match RUNTIME.get_or_init(|| Runtime::new().map_err(|e| format!("初始化 SSH 运行时失败: {e}")))
+    {
+        Ok(runtime) => {
+            runtime.spawn(async move {
+                let result = run(params, incoming, cancelled, &out).await;
+                finish(&out, result);
+            });
+        }
+        Err(message) => finish(&out, Err(message.clone())),
+    }
+    ConnectionHandle {
+        commands,
+        events,
+        stop,
+    }
+}
+
+fn finish(events: &Events, result: Result<String, String>) {
+    let reason = result.unwrap_or_else(|message| {
+        let _ = events.send(Event::Error {
+            message: message.clone(),
+            fatal: true,
+        });
+        message
+    });
+    let _ = events.send(Event::Disconnected { reason });
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HandshakeError {
+    #[error(transparent)]
+    Protocol(#[from] russh::Error),
+    #[error("{0}")]
+    HostKey(String),
+}
+
+pub(crate) struct Handler {
+    hosts: Hosts,
+    fingerprint: String,
+    ready: Option<oneshot::Sender<(String, String)>>,
+    // The sender drops on all exits of russh's session task, including transport errors.
+    _lifetime: oneshot::Sender<()>,
+}
+
+impl client::Handler for Handler {
+    type Error = HandshakeError;
+
+    async fn check_server_key(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key = presented.public_key();
+        self.fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let hosts = self.hosts.clone();
+        task::spawn_blocking(move || hosts.check(&key))
+            .await
+            .map_err(|_| HandshakeError::HostKey("主机密钥校验任务失败".into()))?
+            .map_err(HandshakeError::HostKey)?;
+        Ok(true)
+    }
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(ready) = self.ready.take() {
+            let ident = String::from_utf8_lossy(session.remote_sshid())
+                .trim_end()
+                .to_owned();
+            let _ = ready.send((ident, std::mem::take(&mut self.fingerprint)));
+        }
+        Ok(())
+    }
+}
+
+// The russh task can outlive a cancelled connect_stream future during key exchange.
+// Retain a shutdown handle so a silent peer cannot leave that socket open.
+struct SocketGuard(TcpStream);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+struct Session {
+    client: Client,
+    server_ident: String,
+    fingerprint: String,
+    closed: oneshot::Receiver<()>,
+    _socket: SocketGuard,
+}
+
+async fn login(params: SshParams) -> Result<Session, String> {
+    let mut config = client::Config::default();
+    config.keepalive_interval =
+        (params.keepalive_secs != 0).then(|| Duration::from_secs(params.keepalive_secs.into()));
+    let (ready, identity) = oneshot::channel();
+    let (lifetime, closed) = oneshot::channel();
+    let handler = Handler {
+        hosts: Hosts {
+            endpoint: format!("{}:{}", params.host, params.port),
+            path: params.known_hosts_path,
+            policy: params.host_key_policy,
+        },
+        fingerprint: String::new(),
+        ready: Some(ready),
+        _lifetime: lifetime,
+    };
+    let tcp = tokio::net::TcpStream::connect((params.host.as_str(), params.port))
+        .await
+        .map_err(|e| format!("TCP 连接失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let tcp = tcp
+        .into_std()
+        .map_err(|e| format!("获取 TCP 连接失败: {e}"))?;
+    let socket = SocketGuard(
+        tcp.try_clone()
+            .map_err(|e| format!("复制 TCP 句柄失败: {e}"))?,
+    );
+    let tcp =
+        tokio::net::TcpStream::from_std(tcp).map_err(|e| format!("注册 TCP 连接失败: {e}"))?;
+    let mut client = client::connect_stream(Arc::new(config), tcp, handler)
+        .await
+        .map_err(|e| format!("SSH 握手失败: {e}"))?;
+    let (server_ident, fingerprint) = identity.await.map_err(|_| "未收到 SSH 主机标识")?;
+    let auth = match params.auth {
+        SshAuth::Password(password) => client.authenticate_password(params.user, password).await,
+        SshAuth::PrivateKey { path, passphrase } => {
+            let key =
+                task::spawn_blocking(move || keys::load_secret_key(path, passphrase.as_deref()))
+                    .await
+                    .map_err(|_| "读取 SSH 私钥任务失败")?
+                    .map_err(|_| "读取 SSH 私钥失败，请检查文件格式和口令")?;
+            let hash = if key.algorithm().is_rsa() {
+                client
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|e| format!("协商 RSA 签名算法失败: {e}"))?
+                    .flatten()
+            } else {
+                None
+            };
+            client
+                .authenticate_publickey(
+                    params.user,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await
+        }
+    }
+    .map_err(|e| format!("SSH 认证失败: {e}"))?;
+    if !auth.success() {
+        return Err("SSH 认证失败，服务器拒绝登录".into());
+    }
+    Ok(Session {
+        client: Arc::new(client),
+        server_ident,
+        fingerprint,
+        closed,
+        _socket: socket,
+    })
+}
+
+async fn run(
+    params: SshParams,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    mut stop: watch::Receiver<bool>,
+    events: &Events,
+) -> Result<String, String> {
+    let Session {
+        client,
+        server_ident,
+        fingerprint,
+        mut closed,
+        _socket,
+    } = tokio::select! {
+        biased;
+        _ = stop.changed() => return Ok("已取消连接".into()),
+        result = timeout(params.connect_timeout, login(params)) => result.map_err(|_| "SSH 连接超时")??,
+    };
+    let _ = events.send(Event::Connected {
+        server_ident,
+        fingerprint,
+    });
+    let mut tasks = JoinSet::new();
+    let mut shell: Option<ActiveShell> = None;
+    let remote_closed = loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break false,
+            _ = &mut closed => break true,
+            Some(done) = tasks.join_next(), if !tasks.is_empty() => {
+                match done {
+                    Ok(TaskKind::Shell(result)) => {
+                        // A caller can reopen immediately upon receiving ShellClosed.
+                        shell = None;
+                        let reason = result.unwrap_or_else(|message| {
+                            let _ = events.send(Event::Error { message: message.clone(), fatal: false });
+                            Some(message)
+                        });
+                        let _ = events.send(Event::ShellClosed { reason });
+                    }
+                    Ok(TaskKind::Other) => {}
+                    Err(error) => {
+                        let message = "SSH 子任务异常结束".to_owned();
+                        let _ = events.send(Event::Error { message: message.clone(), fatal: false });
+                        if shell.as_ref().is_some_and(|active| active.id == error.id()) {
+                            shell = None;
+                            let _ = events.send(Event::ShellClosed { reason: Some(message) });
+                        }
+                    }
+                }
+            }
+            command = commands.recv() => {
+                let Some(command) = command else { break false };
+                dispatch(command, &client, events, &mut tasks, &mut shell);
+            }
+        }
+    };
+    commands.close();
+    tasks.shutdown().await;
+    if !remote_closed {
+        let _ = timeout(
+            Duration::from_secs(1),
+            client.disconnect(Disconnect::ByApplication, "disconnect", ""),
+        )
+        .await;
+    }
+    if let Ok(handle) = Arc::try_unwrap(client) {
+        if let Ok(Err(e)) = timeout(Duration::from_secs(1), handle).await {
+            if remote_closed {
+                return Ok(format!("SSH 连接已中断: {e}"));
+            }
+        }
+    }
+    Ok(if remote_closed {
+        "服务器已断开连接"
+    } else {
+        "已断开连接"
+    }
+    .into())
+}
+
+fn dispatch(
+    command: Command,
+    client: &Client,
+    events: &Events,
+    tasks: &mut JoinSet<TaskKind>,
+    shell: &mut Option<ActiveShell>,
+) {
+    let (req_id, op) = match command {
+        Command::OpenShell { cols, rows, term } => {
+            if shell.is_none() {
+                let (send, recv) = mpsc::unbounded_channel();
+                let client = client.clone();
+                let events = events.clone();
+                let task = tasks.spawn(async move {
+                    TaskKind::Shell(channels::shell(client, events, recv, cols, rows, term).await)
+                });
+                *shell = Some(ActiveShell {
+                    id: task.id(),
+                    input: send,
+                });
+            } else {
+                let _ = events.send(Event::Error {
+                    message: "Shell 已经打开或正在打开".into(),
+                    fatal: false,
+                });
+            }
+            return;
+        }
+        Command::Input(bytes) => {
+            if let Some(shell) = shell {
+                let _ = shell.input.send(ShellInput::Data(bytes));
+            }
+            return;
+        }
+        Command::Resize { cols, rows } => {
+            if let Some(shell) = shell {
+                let _ = shell.input.send(ShellInput::Resize(cols, rows));
+            }
+            return;
+        }
+        Command::Exec { req_id, command } => {
+            let client = client.clone();
+            let events = events.clone();
+            tasks.spawn(async move {
+                channels::exec(client, events, req_id, command).await;
+                TaskKind::Other
+            });
+            return;
+        }
+        Command::Disconnect => return, // Routed through the cancellation channel in send().
+        Command::SftpHome { req_id } => (req_id, Operation::Home),
+        Command::SftpList { req_id, path } => (req_id, Operation::List(path)),
+        Command::SftpMkdir { req_id, path } => (req_id, Operation::Mkdir(path)),
+        Command::SftpRemoveFile { req_id, path } => (req_id, Operation::RemoveFile(path)),
+        Command::SftpRemoveDir { req_id, path } => (req_id, Operation::RemoveDir(path)),
+        Command::SftpRename { req_id, from, to } => (req_id, Operation::Rename(from, to)),
+        Command::SftpDownload {
+            req_id,
+            remote,
+            local,
+        } => (req_id, Operation::Download(remote, local)),
+        Command::SftpUpload {
+            req_id,
+            local,
+            remote,
+        } => (req_id, Operation::Upload(local, remote)),
+    };
+    let client = client.clone();
+    let events = events.clone();
+    tasks.spawn(async move {
+        sftp::run(client, events, req_id, op).await;
+        TaskKind::Other
+    });
+}

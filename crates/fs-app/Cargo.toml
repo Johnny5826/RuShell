@@ -1,0 +1,23 @@
+[package]
+name = "fs-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+fs-core = { path = "../fs-core" }
+fs-term = { path = "../fs-term" }
+fs-ui-kit = { path = "../fs-ui-kit" }
+fs-panels = { path = "../fs-panels" }
+fs-ssh = { path = "../fs-ssh" }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.17", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }

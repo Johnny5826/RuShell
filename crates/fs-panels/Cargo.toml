@@ -1,0 +1,15 @@
+[package]
+name = "fs-panels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui = "0.3.0"
+fs-ui-kit = { path = "../fs-ui-kit" }
+fs-core = { path = "../fs-core" }
+fs-term = { path = "../fs-term" }
+
+[dev-dependencies]
+gpui_platform = "0.3.0"
+tempfile = "3"
